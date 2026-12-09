@@ -92,6 +92,12 @@ npx playwright install
 IS_LOCAL=1 ./playwright-runner-hc-e2e.sh Gating --workers=4 --headed
 ```
 
+### ON_QA validation (agentic)
+
+Separate from the E2E suite: validates `ON_QA` Jira bugs on a live cluster via EnMaaS + `playwright-cli`.
+
+See **[on-qa/README.md](./on-qa/README.md)** for required dependencies (`oc`, `playwright-cli`, EnMaaS/Jira env), setup, and commands (`npm run on-qa-validate`).
+
 ---
 
 ## Execution Modes

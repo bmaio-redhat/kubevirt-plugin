@@ -58,17 +58,33 @@ export function canRunOc(): boolean {
   return Boolean(resolveKubeconfig());
 }
 
+/** Strip passwords from oc argv strings before putting them in errors/logs. */
+export function redactOcCommand(cmd: string): string {
+  return cmd
+    .replace(/(-p|--password)\s+"[^"]*"/gi, '$1 "***"')
+    .replace(/(-p|--password)\s+'[^']*'/gi, "$1 '***'")
+    .replace(/(-p|--password)\s+\S+/gi, '$1 ***');
+}
+
 export function runOcCommand(cmd: string, kubeconfig?: string, timeoutMs = MINUTE): string {
   if (EnvVariables.skipOcInvocations) {
-    throw new Error(`oc is disabled (IS_LOCAL=1 or SKIP_OC_LOGIN): ${cmd}`);
+    throw new Error(
+      `oc is disabled (IS_LOCAL=1 or SKIP_OC_LOGIN): ${redactOcCommand(cmd)}`,
+    );
   }
   const kube = kubeconfig ?? resolveKubeconfig();
   const prefix = kube ? `KUBECONFIG="${kube}" ` : '';
-  return execSync(`${prefix}${cmd}`, {
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: timeoutMs,
-  });
+  try {
+    return execSync(`${prefix}${cmd}`, {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+    });
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const detail = redactOcCommand(e.stderr || e.stdout || e.message || String(err));
+    throw new Error(detail);
+  }
 }
 
 function runOc(cmd: string, kubeconfig?: string, timeoutMs = MINUTE): string {
@@ -84,9 +100,19 @@ export function isKubeconfigAuthenticated(kubeconfig: string): boolean {
   }
 }
 
-/** Re-run kubeadmin `oc login` when the on-disk kubeconfig token is missing or expired. */
+/**
+ * Re-run kubeadmin `oc login` when the on-disk kubeconfig is missing, expired,
+ * or pointed at a different cluster than `CLUSTER_URL` / console-derived API.
+ */
 export function ensureKubeconfigAuthenticated(kubeConfigPath: string): void {
-  if (isKubeconfigAuthenticated(kubeConfigPath)) {
+  const clusterUrl = EnvVariables.clusterUrl;
+  const exists = fs.existsSync(kubeConfigPath);
+  const matchesCluster =
+    !clusterUrl ||
+    clusterUrl.includes('cluster.local') ||
+    (exists && kubeconfigMatchesClusterUrl(kubeConfigPath, clusterUrl));
+
+  if (exists && matchesCluster && isKubeconfigAuthenticated(kubeConfigPath)) {
     return;
   }
   ocLoginToCluster(kubeConfigPath);

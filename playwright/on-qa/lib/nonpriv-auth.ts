@@ -1,0 +1,268 @@
+import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+
+import {
+  ensureKubeconfigAuthenticated,
+  getDefaultKubeconfigPath,
+  pinKubeconfigToProcess,
+  redactOcCommand,
+  resolveKubeconfig,
+  runOcCommand,
+} from '../../src/utils/cluster-oc';
+import { EnvVariables } from '../../src/utils/env-variables';
+import { grantNonPrivClusterRbac } from '../../src/utils/nonpriv-cluster-rbac';
+import {
+  ensureNonPrivUserExists,
+  NONPRIV_IDP_NAME,
+  restartOAuthServers,
+  waitForOAuthRollout,
+} from '../../src/utils/nonpriv-user-setup';
+import { MINUTE, SECOND } from '../../src/utils/test-config';
+
+import {
+  detectRequiresNonPriv,
+  type LimitedAuthKind,
+} from './nonpriv-detect';
+import type { SessionConfig } from './types';
+
+export { detectRequiresNonPriv };
+export type { LimitedAuthKind };
+
+export type AuthMode = {
+  nonPriv: boolean;
+  /** True when UI user is view-only (read-only ticket wording). */
+  readOnly: boolean;
+  idp: string;
+  username: string;
+  password: string;
+  testNamespace: string;
+  reasons: string[];
+};
+
+/**
+ * Resolve or create a kubeconfig, then `oc login` as kubeadmin with OPENSHIFT_* credentials.
+ * Same pattern as Playwright non-priv global setup — does not require a pre-authed file.
+ * Forces oc on even when the shell has IS_LOCAL / SKIP_OC_LOGIN (Playwright local-dev flags).
+ */
+export function ensureKubeadminOcSession(): string {
+  process.env.ON_QA_VALIDATE = '1';
+  if (!EnvVariables.password) {
+    throw new Error(
+      'OPENSHIFT_PASSWORD (or BRIDGE_KUBEADMIN_PASSWORD) is required for kubeadmin oc login',
+    );
+  }
+  const kubePath =
+    resolveKubeconfig() || process.env.KUBECONFIG || getDefaultKubeconfigPath();
+  fs.mkdirSync(path.dirname(path.resolve(kubePath)), { recursive: true });
+  ensureKubeconfigAuthenticated(kubePath);
+  pinKubeconfigToProcess(kubePath);
+  return kubePath;
+}
+
+export function buildAuthMode(
+  limited: boolean,
+  reasons: string[] = [],
+  kind: LimitedAuthKind | null = 'nonpriv',
+): AuthMode {
+  if (!limited) {
+    return {
+      nonPriv: false,
+      readOnly: false,
+      idp: process.env.KUBEADMIN_IDP || 'kube:admin',
+      username: EnvVariables.username,
+      password: EnvVariables.password,
+      testNamespace: EnvVariables.testNamespace,
+      reasons,
+    };
+  }
+
+  const readOnly = kind === 'readonly';
+  // Same Playwright test-users identity as NON_PRIV=1 (optional override via READONLY_USERNAME).
+  const username =
+    (readOnly && (process.env.READONLY_USERNAME || process.env.ON_QA_READONLY_USER)) ||
+    EnvVariables.testUsername;
+
+  return {
+    nonPriv: true,
+    readOnly,
+    idp: process.env.TEST_IDP || NONPRIV_IDP_NAME,
+    username,
+    password: EnvVariables.testUserPassword,
+    testNamespace: EnvVariables.testNonprivNamespace || EnvVariables.testNamespace,
+    reasons,
+  };
+}
+
+/** Create the fixture project/namespace if missing (kept after the run). */
+export function ensureTestNamespace(namespace: string, kubePath?: string): void {
+  const kube = kubePath || ensureKubeadminOcSession();
+  try {
+    runOcCommand(`oc get project ${namespace}`, kube, 30 * SECOND);
+  } catch {
+    runOcCommand(
+      `oc new-project ${namespace} --display-name="${namespace}"`,
+      kube,
+      MINUTE,
+    );
+  }
+}
+
+/**
+ * argv-based oc login into an isolated kubeconfig.
+ * Clears env KUBECONFIG so login cannot overwrite the kubeadmin session file.
+ */
+function ocLoginArgv(
+  clusterUrl: string,
+  username: string,
+  password: string,
+  kubeconfigOut: string,
+): void {
+  const env = { ...process.env, KUBECONFIG: kubeconfigOut };
+  try {
+    execFileSync(
+      'oc',
+      [
+        'login',
+        clusterUrl,
+        '-u',
+        username,
+        '-p',
+        password,
+        '--insecure-skip-tls-verify=true',
+        `--kubeconfig=${kubeconfigOut}`,
+      ],
+      {
+        encoding: 'utf-8',
+        timeout: 2 * MINUTE,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    throw new Error(redactOcCommand(e.stderr || e.stdout || e.message || String(err)));
+  }
+}
+
+/** Prove htpasswd credentials work before spending time on the console UI. */
+async function verifyLimitedUserOcLogin(
+  username: string,
+  password: string,
+  kubeadminPath: string,
+): Promise<void> {
+  const clusterUrl = EnvVariables.clusterUrl;
+  let lastErr = '';
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const tmp = path.join(os.tmpdir(), `pw-onqa-verify-${Date.now()}-${attempt}.kube`);
+    try {
+      ocLoginArgv(clusterUrl, username, password, tmp);
+      const who = execFileSync('oc', ['whoami', `--kubeconfig=${tmp}`], {
+        encoding: 'utf-8',
+        timeout: 30_000,
+        env: { ...process.env, KUBECONFIG: tmp },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (who !== username) {
+        throw new Error(`oc whoami returned "${who}", expected "${username}"`);
+      }
+      return;
+    } catch (err) {
+      lastErr = redactOcCommand((err as Error).message || String(err));
+      if (attempt < 4) await new Promise((r) => setTimeout(r, 10_000));
+    } finally {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        /* ignore */
+      }
+      // Always restore kubeadmin as the process default after the probe.
+      pinKubeconfigToProcess(kubeadminPath);
+    }
+  }
+  throw new Error(
+    `test-users login failed for "${username}" after retries (check TEST_PASSWORD / htpasswd): ${lastErr}`,
+  );
+}
+
+/**
+ * Ensure test-users IDP + htpasswd user + RBAC exist (same as Playwright NON_PRIV setup).
+ * Logs in with kubeadmin via oc (OPENSHIFT_USERNAME/PASSWORD); UI login uses the limited user.
+ * Read-only tickets use the same TEST_USERNAME with view-only RBAC (not a separate invented user).
+ */
+export async function prepareNonPrivCluster(auth: AuthMode): Promise<void> {
+  if (!auth.password) {
+    throw new Error('TEST_PASSWORD (or TEST_USER_PASSWORD) is required for non-priv / read-only ON_QA login');
+  }
+  const kubePath = ensureKubeadminOcSession();
+
+  const changed = ensureNonPrivUserExists(auth.username, auth.password, kubePath);
+  if (changed) {
+    // Secret apply does not remount into running oauth pods — restart then wait.
+    restartOAuthServers(kubePath);
+    await waitForOAuthRollout(kubePath);
+    await new Promise((r) => setTimeout(r, 20_000));
+  } else {
+    await waitForOAuthRollout(kubePath, 90_000);
+    await new Promise((r) => setTimeout(r, 5_000));
+  }
+
+  ensureTestNamespace(auth.testNamespace, kubePath);
+  await verifyLimitedUserOcLogin(auth.username, auth.password, kubePath);
+  // Probe can leave tokens stale — re-assert kubeadmin before RBAC / agent oc.
+  ensureKubeconfigAuthenticated(kubePath);
+  pinKubeconfigToProcess(kubePath);
+
+  await grantNonPrivClusterRbac({
+    kubeconfigPath: kubePath,
+    cnvNamespace: EnvVariables.cnvNamespace,
+    testNamespace: auth.testNamespace,
+    username: auth.username,
+    viewOnly: auth.readOnly,
+  });
+}
+
+export function applyAuthToSessionConfig(
+  config: SessionConfig,
+  auth: AuthMode,
+): SessionConfig {
+  return {
+    ...config,
+    authMethod: 'credentials',
+    username: auth.username,
+    password: auth.password,
+    idp: auth.idp,
+    nonPriv: auth.nonPriv,
+  };
+}
+
+export function formatAuthModeForPrompt(auth: AuthMode): string {
+  if (!auth.nonPriv) {
+    return [
+      '- Auth: cluster-admin (kube:admin / privileged)',
+      '- oc CRUD uses the same kubeadmin kubeconfig as Playwright E2E',
+    ].join('\n');
+  }
+  if (auth.readOnly) {
+    return [
+      '- Auth: READ-ONLY — same Playwright test-users IDP user with view-only RBAC; setup via kubeadmin oc',
+      `- UI user: ${auth.username} (view permissions only)`,
+      `- OAuth IDP: ${auth.idp}`,
+      `- Test namespace for oc setup: ${auth.testNamespace}`,
+      `- Detection: ${auth.reasons.slice(0, 5).join('; ') || 'explicit'}`,
+      '- Validate view-only / permission-gated UI; do not expect create/edit/delete controls',
+      '- Do NOT create RoleBindings or invent users — orchestrator already logged you in',
+      '- oc CRUD still uses kubeadmin kubeconfig (cluster setup), not the UI user token',
+    ].join('\n');
+  }
+  return [
+    '- Auth: NON-PRIVILEGED (limited permissions) — same lane as Playwright NON_PRIV=1',
+    `- UI user: ${auth.username}`,
+    `- OAuth IDP: ${auth.idp}`,
+    `- Test namespace (user has admin): ${auth.testNamespace}`,
+    `- Detection: ${auth.reasons.slice(0, 5).join('; ') || 'explicit'}`,
+    '- Validate permission-gated UI as this user; do not expect cluster-admin-only controls',
+    '- oc CRUD still uses kubeadmin kubeconfig (cluster setup), not the UI user token',
+  ].join('\n');
+}

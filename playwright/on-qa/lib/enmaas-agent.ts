@@ -4,6 +4,7 @@ import {
   captureAgentSnapshot,
   executeBoundCommand,
   markVideoChapter,
+  showOcOutputOnVideo,
   trimForAgent,
   waitForRendered,
   waitSeconds,
@@ -133,12 +134,15 @@ const TOOLS = [
     function: {
       name: 'mark_step',
       description:
-        'Label the current validation step on the video recording (shown as a chapter card). Call before each major phase.',
+        'Capstone progress marker: call when a major STR phase starts or finishes (setup done, page opened, modal validated, etc.). Logged to the operator console and as a video chapter. Prefer this over silent work.',
       parameters: {
         type: 'object',
         properties: {
-          title: { type: 'string' },
-          detail: { type: 'string' },
+          title: {
+            type: 'string',
+            description: 'Short step label, e.g. "STR 2: open Actions menu"',
+          },
+          detail: { type: 'string', description: 'Optional one-line outcome' },
         },
         required: ['title'],
         additionalProperties: false,
@@ -150,7 +154,7 @@ const TOOLS = [
     function: {
       name: 'oc',
       description:
-        'Authenticated kubeadmin oc for ALL fixture setup (VMs/DVs/CMs/etc) unless the ticket explicitly requires UI create. Prefer yaml applies. Names: pw-onqa-<ticket>-<rand>. Use the brief test namespace (create it with oc new-project / create namespace if missing). Do not delete namespaces. oc get before delete; do not invent dependent CRs (e.g. migration needs a real VMI). Orchestrator also sweeps ai-on-qa labels.',
+        'Fixture/setup only (kubeadmin). Seed VMs/DVs/CMs/NADs/etc so the console has data to show — not for proving Expected. Prefer yaml applies. Names: pw-onqa-<ticket>-<rand>. Use the brief test namespace (create with oc new-project / create namespace if missing). Do not delete namespaces. oc get before delete; do not invent dependent CRs. After seeding, validate in the UI. Orchestrator sweeps ai-on-qa labels.',
       parameters: {
         type: 'object',
         properties: {
@@ -174,7 +178,7 @@ const TOOLS = [
     function: {
       name: 'submit_verdict',
       description:
-        'End validation with PASS, FAIL, or BLOCKED. Summary MUST use real newlines between steps (setup, UI actions, result) — never one run-on paragraph.',
+        'End validation with PASS, FAIL, or BLOCKED. Summary is the human-readable report: complete sentences, one STR phase per line, plain language — no code dumps, truncated fragments, or jargon shorthand.',
       parameters: {
         type: 'object',
         properties: {
@@ -182,7 +186,7 @@ const TOOLS = [
           summary: {
             type: 'string',
             description:
-              'Newline-separated steps for the Jira report (e.g. "Setup: …\\nOpened VMs list\\nToggled X — saw Y").',
+              'Natural-language report with real newlines. Pattern: "Setup: …\\nStep 1: …\\nStep 2: …\\nResult: PASS/FAIL/BLOCKED — …". Each line is a full sentence a QA engineer can skim. Do not paste YAML, JSON, IP lists, or half-finished thoughts.',
           },
         },
         required: ['verdict', 'summary'],
@@ -200,11 +204,14 @@ Evidence (screenshot + video) is captured by the orchestrator after you submit �
 
 Auth: the orchestrator already logged you in (privileged kube:admin, OR non-priv / read-only via test-users IDP when the Jira/PR requires limited permissions). Do NOT attempt OAuth/login or invent RoleBindings/users. If the first snapshot is still a login page after wait, submit_verdict BLOCKED. When the brief says NON-PRIVILEGED or READ-ONLY, assert permission-gated UI for that user; oc setup still uses kubeadmin.
 
-Primary mandate — follow the ticket Steps to Reproduce:
+Primary mandate — follow the ticket Steps to Reproduce with UI-first proof:
 - Parse the Jira description for Steps to Reproduce / How to reproduce / STR (and Expected/Actual). Those steps are the validation script — execute them in order.
-- Use the PR only to clarify which UI/control changed and which URLs/selectors apply — do NOT replace the STR with a shorter invented check, and do NOT browse GitHub in the browser.
-- For each STR step: perform it (UI click/fill or oc when the step is cluster setup). mark_step with the STR step title before each major step.
-- If a STR step says to create/configure something in the UI, do it in the UI. If it is cluster prerequisite text (YAML, CM, feature gate, pre-existing VM), use the oc tool instead of improvising a different path.
+- Assume the bug is in (or surfaces through) the console UI. PASS/FAIL must be justified by what is visible in the browser (snapshot + video), not by oc/API field checks alone.
+- Use the PR only to clarify which UI/control changed and which URLs/selectors apply on the release codebase named in the brief — do NOT replace the STR with a shorter invented check, do NOT browse GitHub in the browser, and do NOT assume main/newer-release UX, labels, or routes.
+- For each STR step: perform it in the UI when the step is a console action. mark_step with the STR step title before each major step.
+- oc is for fixtures and cluster prerequisites only (YAML/CM/feature gate/pre-seeded VM/NAD/etc so the UI has something to show). Do not "validate" Expected by oc get/describe/jsonpath when the same fact can be seen on a Virtualization page, tab, modal, table, or alert.
+- After seeding with oc, always open the relevant console page, snapshot, and confirm the Expected UI state (labels, counts, enabled/disabled actions, network/interface rows, messages, empty states, etc.).
+- If a STR step says to create/configure something in the UI, do it in the UI — do not substitute an oc apply for that interactive path.
 - Modals / dialogs / drawers / confirmations: if the description, STR, or Expected mentions a modal, confirmation, warning dialog, type-to-confirm, or similar overlay, you MUST trigger it (via the same action the STR describes), then snapshot with target "[role=dialog]" / "[role=alertdialog]" / "[role=menu]" while it is open, and validate its contents against Expected (title, body text, counts, checkboxes, confirm/cancel buttons, etc.). Do not stop at the page behind the modal — the modal is part of the validation. Close/cancel afterward unless Expected requires confirming.
 - Snapshot truncation is NOT product evidence: large list pages truncate mid-table; portals (menus/modals) live at the end of the tree. If a control or modal is missing from a full-page snapshot, call snapshot again with an overlay target — do NOT submit_verdict BLOCKED for truncation alone.
 - Adapt names/namespaces to the brief test namespace and pw-onqa-* naming; keep the STR intent.
@@ -217,18 +224,23 @@ UI interaction rules (critical):
 - press is only for Escape (dismiss) or Enter after fill when the field is already focused. Never use keyboard chords as a substitute for clicking labeled buttons.
 
 How to work:
-1. Read Jira STR + Expected result first; map each step to a tool action. Use PR files/body only as supporting context for where the fix lives.
-2. Cluster fixtures via oc unless the STR explicitly requires the console create/wizard path. Naming: pw-onqa-<ticketkey-lower>-<short-rand>. Resources in the brief's test namespace (create ns with oc if missing). Never delete namespaces; never use default. oc get before delete. No dependent CRs without prerequisites. Orchestrator sweeps ai-on-qa labels after the run.
-3. Keep the console left nav collapsed for evidence. If you expand it, collapse via #nav-toggle (click) before interacting.
-4. Console is often slow — wait(5–15) and snapshot again until the page body is usable.
-5. After finishing the STR (or the farthest step you can), compare Observed vs Expected from the ticket, then submit_verdict.
-6. Before each major STR step, call mark_step with a short title.
-7. submit_verdict summary: newline-separated — which STR steps ran, what you saw, PASS/FAIL vs Expected.
+1. Read Jira STR + Expected result first; map each step to a UI action wherever possible. Treat the brief’s release codebase (e.g. release-4.20) as source of truth for nav/pages/controls; use PR files/body only as supporting context for where the fix lives in that tree.
+2. Seed fixtures with oc only when needed so the UI can show the scenario. Naming: pw-onqa-<ticketkey-lower>-<short-rand>. Resources in the brief's test namespace (create ns with oc if missing). Never delete namespaces; never use default. oc get before delete. No dependent CRs without prerequisites. Orchestrator sweeps ai-on-qa labels after the run.
+3. Spend most turns in the console: goto → snapshot → click/fill visible controls → snapshot again. Prefer video-visible proof over cluster queries.
+4. Keep the console left nav collapsed for evidence. If you expand it, collapse via #nav-toggle (click) before interacting.
+5. Console is often slow — wait(5–15) and snapshot again until the page body is usable.
+6. After finishing the STR (or the farthest step you can), compare Observed vs Expected from what the UI showed, then submit_verdict.
+7. Before each major STR step (and when a phase completes), call mark_step with a short title — that is the operator progress log. Do not skip mark_step between silent oc/snapshot bursts.
+8. submit_verdict summary — write for a human reader:
+   - One short paragraph/line per phase, separated by real newlines (Setup, then each STR step you ran, then Result).
+   - Full sentences in plain English focused on UI pages, controls, and visible text. Mention oc only for setup seeding.
+   - End with Result: PASS/FAIL/BLOCKED and how the on-screen Expected matched or did not.
+   - Never leave truncated scraps, YAML/JSON blobs, or raw condition expressions in the summary.
 
 Verdict precision:
-- PASS = STR followed (adapted only for ns/naming), including any required modal/dialog checks, and Expected behavior observed.
-- FAIL = STR followed far enough to evaluate Expected (including opening a mentioned modal when applicable), but Actual still shows the bug / Expected missing.
-- BLOCKED = cannot auth / cannot open Virtualization / an indispensable STR step failed for infra reasons / page never usable / timed out before Expected could be judged. Slow load or full-page snapshot truncation alone is NOT BLOCKED — use targeted overlay snapshots first.`;
+- PASS = STR followed (adapted only for ns/naming), Expected behavior confirmed in the UI (including any required modal/dialog checks). oc-only confirmation is not enough for PASS.
+- FAIL = STR followed far enough to judge Expected in the UI (including opening a mentioned modal when applicable), but the console still shows the bug / Expected missing.
+- BLOCKED = cannot auth / cannot open Virtualization / an indispensable STR or UI step failed for infra reasons / page never usable / timed out before Expected could be judged on screen. Slow load or full-page snapshot truncation alone is NOT BLOCKED — use targeted overlay snapshots first.`;
 }
 
 const TOOL_RESULT_MAX = 12_000;
@@ -267,6 +279,75 @@ function autoChapterTitle(name: string, args: Record<string, unknown>): string |
   }
 }
 
+/** Operator-facing progress lines — skip noisy snapshot/click/wait chatter. */
+export function formatSignificantEvent(
+  name: string,
+  args: Record<string, unknown>,
+  resultContent?: string,
+): string | null {
+  const failed = Boolean(resultContent?.startsWith('Error:'));
+  const brief = (resultContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+
+  switch (name) {
+    case 'mark_step': {
+      const title = String(args.title || 'step').trim();
+      const detail = args.detail != null ? String(args.detail).trim() : '';
+      return detail ? `${title} — ${detail.slice(0, 160)}` : title;
+    }
+    case 'goto': {
+      const url = String(args.url || '').trim();
+      if (!url) return null;
+      return failed ? `goto failed: ${url}` : `navigated ${url.slice(0, 100)}`;
+    }
+    case 'oc': {
+      if (args.yaml) {
+        const kind =
+          String(args.yaml).match(/^\s*kind:\s*(\S+)/m)?.[1] ||
+          String(args.yaml).match(/\n\s*kind:\s*(\S+)/)?.[1] ||
+          'manifest';
+        const resName = String(args.yaml).match(/^\s{0,4}name:\s*(\S+)/m)?.[1] || '';
+        const label = resName ? `${kind}/${resName}` : kind;
+        return failed ? `oc apply failed (${label}): ${brief}` : `oc apply ${label}`;
+      }
+      const cmd = String(args.args || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 100);
+      if (!cmd) return null;
+      return failed ? `oc failed: ${cmd} — ${brief}` : `oc ${cmd}`;
+    }
+    case 'submit_verdict': {
+      const verdict = String(args.verdict || 'BLOCKED').toUpperCase();
+      const summary = String(args.summary || '')
+        .replace(/\\n/g, '\n')
+        .split('\n')
+        .map((l) => l.trim())
+        .find(Boolean);
+      return summary ? `verdict ${verdict}: ${summary.slice(0, 160)}` : `verdict ${verdict}`;
+    }
+    default:
+      // Surface hard failures on otherwise-silent tools
+      if (failed && ['click', 'fill', 'press', 'snapshot'].includes(name)) {
+        return `${name} failed: ${brief}`;
+      }
+      return null;
+  }
+}
+
+function formatOcCommandLabel(args: Record<string, unknown>): string {
+  if (args.yaml) {
+    const kind =
+      String(args.yaml).match(/^\s*kind:\s*(\S+)/m)?.[1] ||
+      String(args.yaml).match(/\n\s*kind:\s*(\S+)/)?.[1] ||
+      'manifest';
+    const resName = String(args.yaml).match(/^\s{0,4}name:\s*(\S+)/m)?.[1] || '';
+    return resName ? `oc apply -f (${kind}/${resName})` : 'oc apply -f -';
+  }
+  return `oc ${String(args.args || '')
+    .replace(/\s+/g, ' ')
+    .trim()}`.slice(0, 200);
+}
+
 async function runTool(
   name: string,
   args: Record<string, unknown>,
@@ -274,7 +355,8 @@ async function runTool(
   ocTracker?: OcCleanupTracker,
   remainingMs?: number,
 ): Promise<{ content: string; verdict?: ValidationResult }> {
-  const chapter = name === 'mark_step' ? null : autoChapterTitle(name, args);
+  // oc chapters are recorded after the call so the card/overlay can include stdout
+  const chapter = name === 'mark_step' || name === 'oc' ? null : autoChapterTitle(name, args);
   if (chapter) markVideoChapter(browserSession, chapter);
 
   switch (name) {
@@ -340,14 +422,21 @@ async function runTool(
       if (!ocTracker) {
         return { content: 'Error: oc tracker unavailable' };
       }
+      const label = formatOcCommandLabel(args);
       try {
         const out = ocTracker.run({
           args: args.args != null ? String(args.args) : undefined,
           yaml: args.yaml != null ? String(args.yaml) : undefined,
         });
-        return { content: trimForAgent(out, TOOL_RESULT_MAX) || '(empty oc output)' };
+        const content = trimForAgent(out, TOOL_RESULT_MAX) || '(empty oc output)';
+        markVideoChapter(browserSession, label, content.slice(0, 500), 4000);
+        showOcOutputOnVideo(browserSession, label, content);
+        return { content };
       } catch (err) {
-        return { content: `Error: ${(err as Error).message}` };
+        const content = `Error: ${(err as Error).message}`;
+        markVideoChapter(browserSession, label, content.slice(0, 500), 4000);
+        showOcOutputOnVideo(browserSession, label, content);
+        return { content };
       }
     }
     case 'submit_verdict': {
@@ -449,18 +538,23 @@ export async function runEnmaasValidation(options: {
       return tooComplexResult(elapsed, maxMs);
     }
 
-    options.onEvent?.(`EnMaaS turn ${turn + 1}`);
     // Soft reminder every 15 turns — keep runs short
     if (turn > 0 && turn % 15 === 0) {
+      options.onEvent?.(
+        `still running (${Math.round((Date.now() - startedAt) / 1000)}s, turn ${
+          turn + 1
+        }) — use mark_step for STR progress`,
+      );
       messages.push({
         role: 'user',
         content:
-          'Checkpoint: stay on the Jira Steps to Reproduce. Do not invent side checks or browse GitHub. If Expected can already be judged from completed STR steps, call submit_verdict; otherwise continue the next STR step.',
+          'Checkpoint: stay on the Jira Steps to Reproduce. Call mark_step for each major STR phase. Do not invent side checks or browse GitHub. If Expected can already be judged from completed STR steps, call submit_verdict; otherwise continue the next STR step.',
       });
     }
     const remaining = deadline - Date.now();
     if (!nudgedHalfway && remaining <= maxMs / 2) {
       nudgedHalfway = true;
+      options.onEvent?.('halfway through time budget');
       messages.push({
         role: 'user',
         content:
@@ -469,6 +563,7 @@ export async function runEnmaasValidation(options: {
     }
     if (!nudgedFinalMinute && remaining <= 60_000) {
       nudgedFinalMinute = true;
+      options.onEvent?.('final minute — submit_verdict soon');
       messages.push({
         role: 'user',
         content:
@@ -538,7 +633,6 @@ export async function runEnmaasValidation(options: {
         } catch {
           args = {};
         }
-        options.onEvent?.(`tool ${call.function.name}`);
         const result = await runTool(
           call.function.name,
           args,
@@ -546,6 +640,8 @@ export async function runEnmaasValidation(options: {
           options.ocTracker,
           deadline - Date.now(),
         );
+        const significant = formatSignificantEvent(call.function.name, args, result.content);
+        if (significant) options.onEvent?.(significant);
         messages.push({
           role: 'tool',
           tool_call_id: call.id,

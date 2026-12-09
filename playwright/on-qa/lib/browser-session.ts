@@ -395,13 +395,84 @@ export function markVideoChapter(
   ];
   if (description) {
     parts.push(
-      `--description ${JSON.stringify(description.replace(/[\r\n]+/g, ' ').slice(0, 200))}`,
+      `--description ${JSON.stringify(description.replace(/[\r\n]+/g, ' ').slice(0, 500))}`,
     );
   }
   try {
     execRaw(parts.join(' '));
   } catch {
     // best effort — do not break validation if chapter fails
+  }
+}
+
+/**
+ * Paint an oc command + stdout/stderr panel onto the page so the recording
+ * shows what the cluster call returned (chapter cards alone are too short).
+ */
+export function showOcOutputOnVideo(
+  browserSession: string,
+  command: string,
+  output: string,
+  holdMs = 4500,
+): void {
+  const payload = JSON.stringify({
+    cmd: String(command || '').slice(0, 240),
+    out: String(output || '').slice(0, 3500),
+  });
+  const script = `() => {
+  const data = ${payload};
+  const id = 'on-qa-oc-overlay';
+  document.getElementById(id)?.remove();
+  const el = document.createElement('div');
+  el.id = id;
+  el.setAttribute('data-test', 'on-qa-oc-overlay');
+  el.style.cssText = [
+    'position:fixed',
+    'inset:auto 16px 16px 16px',
+    'z-index:2147483647',
+    'max-height:42vh',
+    'overflow:auto',
+    'padding:12px 14px',
+    'border-radius:8px',
+    'background:rgba(12,12,12,0.92)',
+    'color:#e8e8e8',
+    'font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace',
+    'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
+    'white-space:pre-wrap',
+    'word-break:break-word',
+    'pointer-events:none',
+  ].join(';');
+  const title = document.createElement('div');
+  title.textContent = 'oc (fixture)';
+  title.style.cssText = 'font-weight:700;color:#7ee787;margin-bottom:6px;font-size:13px';
+  const cmdEl = document.createElement('div');
+  cmdEl.textContent = '$ ' + data.cmd;
+  cmdEl.style.cssText = 'color:#79c0ff;margin-bottom:8px';
+  const outEl = document.createElement('div');
+  outEl.textContent = data.out || '(empty output)';
+  outEl.style.color = '#d0d0d0';
+  el.append(title, cmdEl, outEl);
+  document.documentElement.appendChild(el);
+  return 'shown';
+}`;
+  try {
+    executeBoundCommand(browserSession, `eval ${JSON.stringify(script)}`);
+    execSync(`sleep ${Math.max(1, Math.ceil(holdMs / 1000))}`, {
+      timeout: holdMs + 3000,
+    });
+  } catch {
+    // best effort
+  } finally {
+    try {
+      executeBoundCommand(
+        browserSession,
+        `eval ${JSON.stringify(
+          `() => { document.getElementById('on-qa-oc-overlay')?.remove(); return 'cleared'; }`,
+        )}`,
+      );
+    } catch {
+      // best effort
+    }
   }
 }
 

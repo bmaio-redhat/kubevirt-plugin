@@ -18,6 +18,7 @@ const { values: flags } = parseArgs({
     'dry-run': { type: 'boolean' },
     'write-jira': { type: 'boolean' },
     'mark-verified': { type: 'boolean' },
+    verbose: { type: 'boolean', short: 'v' },
     'console-url': { type: 'string' },
     json: { type: 'boolean' },
     help: { type: 'boolean', short: 'h' },
@@ -44,6 +45,7 @@ OPTIONS
       --dry-run        Queue + gates only
       --write-jira     Comment/attach + ai-verified label on PASS (off by default)
       --mark-verified  With --write-jira: also transition PASS to Verified (off by default)
+  -v, --verbose        Stream EnMaaS capstone steps (mark_step/goto/oc/verdict) after the loop starts
       --console-url    Override WEB_CONSOLE_URL
       --json           JSON results
   -h, --help           Show help
@@ -100,6 +102,7 @@ async function main(): Promise<void> {
     dryRun: !!flags['dry-run'],
     writeJira,
     markVerified,
+    verbose: !!flags.verbose,
     onEvent: (msg) => console.log(`[Action] ${msg}`),
   });
 
@@ -108,9 +111,20 @@ async function main(): Promise<void> {
   } else {
     console.log('\nON_QA results');
     for (const o of outcomes) {
-      console.log(
-        `[Status] ${o.key} ${o.status} — ${o.reason}${o.jiraWritten ? ' (jira updated)' : ''}`,
-      );
+      const note = o.jiraWritten ? ' (jira updated)' : '';
+      const reason = String(o.reason || '')
+        .replace(/\\n/g, '\n')
+        .trim();
+      const lines = reason
+        .split(/\n+/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      if (lines.length <= 1) {
+        console.log(`[Status] ${o.key} ${o.status} — ${reason || '(no summary)'}${note}`);
+      } else {
+        console.log(`[Status] ${o.key} ${o.status}${note}`);
+        for (const line of lines) console.log(`  ${line}`);
+      }
     }
   }
 

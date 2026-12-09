@@ -92,7 +92,9 @@ GITHUB_TOKEN="$(gh auth token)" npm run on-qa-validate -- -V 5.0.z --ticket CNV-
 GITHUB_TOKEN="$(gh auth token)" npm run on-qa-validate -- -V 5.0.z --ticket CNV-102200 --write-jira --mark-verified
 ```
 
-CLI flags: `-V` / `--version`, `--ticket`, `--limit`, `--dry-run`, `--write-jira`, `--mark-verified`, `--console-url`, `--json`, `-h`.
+CLI flags: `-V` / `--version`, `--ticket`, `--limit`, `--dry-run`, `--write-jira`, `--mark-verified`, `-v` / `--verbose` (EnMaaS step stream), `--console-url`, `--json`, `-h`.
+
+By default, `[Action]` logs stop after `Running EnMaaS validation loop…` (setup/teardown still print). Pass `-v` / `--verbose` to stream agent capstones (`mark_step`, `goto`, `oc`, verdict).
 
 ---
 
@@ -109,6 +111,7 @@ CLI flags: `-V` / `--version`, `--ticket`, `--limit`, `--dry-run`, `--write-jira
 | `GITHUB_TOKEN`                                      | Recommended          | PR / fix-version gate                                                           |
 | `TEST_USERNAME`, `TEST_PASSWORD`                    | Non-priv / read-only | Ensured via `test-users` IDP when needed                                        |
 | `ON_QA_NON_PRIV=1` / `ON_QA_READONLY=1`             | No                   | Force limited / view-only UI user                                               |
+| `ON_QA_RELEASE_BRANCH` / `ON_QA_CODE_REF`           | No                   | Force codebase context (e.g. `release-4.20`); else git / PR base / cluster OCP  |
 | `ON_QA_MAX_MS`                                      | No                   | Wall-clock budget per ticket (default `900000` = 15 min)                        |
 | `ON_QA_MAX_TURNS`                                   | No                   | Optional turn cap (default: safety ceiling only)                                |
 | `PLAYWRIGHT_VIEWPORT`                               | No                   | Default `1920x1080`                                                             |
@@ -121,7 +124,8 @@ CLI flags: `-V` / `--version`, `--ticket`, `--limit`, `--dry-run`, `--write-jira
 
 - **Fixtures:** authenticated `oc` (kubeadmin) for setup unless the ticket explicitly requires UI create. Manifests get `ai-on-qa` / `ai-on-qa-run` labels; orchestrator deletes those resources after each ticket. Namespace is created if missing; **deleting** namespaces / node / exec / debug stays blocked.
 - **Non-priv / read-only:** detected from Jira/PR text (or forced via env). kubeadmin still drives `oc`; console opens as the limited user. Namespace RBAC includes `cluster-monitoring-view` for Prometheus.
-- **STR-first:** agent follows Steps to Reproduce; Expected is the pass/fail bar. Modals/menus: after open, snapshot uses overlay targets (`[role=dialog]`, `[role=menu]`, …) so portal UI is not lost to full-page truncation.
+- **STR-first, UI-proof:** agent follows Steps to Reproduce; Expected must be confirmed in the console (video/snapshot), not via `oc` alone. `oc` seeds fixtures only. Modals/menus: after open, snapshot uses overlay targets (`[role=dialog]`, `[role=menu]`, …) so portal UI is not lost to full-page truncation.
+- **Release codebase:** brief includes the release tree under test (`release-X.Y` from env, git HEAD, PR base, or cluster OCP). Agent must match that branch’s UI — not main/newer.
 - **Budget:** over `ON_QA_MAX_MS` → `BLOCKED` (too complex). Slow load or snapshot truncation alone is not BLOCKED.
 
-Artifacts (per ticket): `playwright/on-qa/.sessions/<TICKET>/evidence.png` and `validation.webm` (gitignored). Video chapters mark major steps.
+Artifacts (per ticket): `playwright/on-qa/.sessions/<TICKET>/evidence.png` and `validation.webm` (gitignored). Video chapters mark major steps; each `oc` call also paints a short on-page overlay with the command and stdout/stderr so fixture output is visible in the recording.

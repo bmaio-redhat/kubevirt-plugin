@@ -81,6 +81,8 @@ export async function findMergedPrForTicket(ticketKey: string): Promise<GithubPr
 export type GithubPrDetails = GithubPrSummary & {
   body: string;
   files: string[];
+  /** Branch the PR merged into (e.g. release-4.20, main). */
+  baseBranch: string | null;
 };
 
 /** Full PR body + changed paths for agent validation planning. */
@@ -112,5 +114,6 @@ export async function getPrDetails(prNumber: number): Promise<GithubPrDetails> {
     url: pr.html_url as string,
     body: ((pr.body as string) || '').trim(),
     files,
+    baseBranch: (pr.base as { ref?: string } | undefined)?.ref || null,
   };
 }

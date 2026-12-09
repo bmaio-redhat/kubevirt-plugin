@@ -16,6 +16,11 @@ import {
   takeBoundScreenshot,
 } from './browser-session';
 import { formatClusterEnv, type ClusterEnv } from './cluster-version';
+import {
+  formatCodebaseContext,
+  resolveCodebaseContext,
+  type CodebaseContext,
+} from './codebase-context';
 import { getEnmaasModelLabel, getEnvDefaults, getJiraAuth } from './config';
 import { runEnmaasValidation, type ValidationResult } from './enmaas-agent';
 import { getPrDetails, type GithubPrDetails } from './github-client';
@@ -71,12 +76,13 @@ function formatPrBlock(pr: GithubPrDetails): string {
   return [
     `### PR #${pr.number}: ${pr.title}`,
     `URL: ${pr.url}`,
+    `Base branch: ${pr.baseBranch || 'unknown'}`,
     `Merged: ${pr.mergedAt || 'unknown'}`,
     '',
     'Body:',
     body || '(empty)',
     '',
-    'Changed files:',
+    'Changed files (paths in the release tree the PR targeted):',
     fileLines,
   ].join('\n');
 }
@@ -87,6 +93,7 @@ function buildPrompt(
   clusterEnv: ClusterEnv,
   prs: GithubPrDetails[],
   auth: AuthMode,
+  codebase: CodebaseContext,
 ): string {
   const ticketSlug = ticket.key.toLowerCase().replace(/[^a-z0-9]/g, '');
   const sampleName = generateRandomName(`onqa-${ticketSlug}`);
@@ -114,6 +121,9 @@ function buildPrompt(
     `- Resource name example (Playwright pw- convention): ${sampleName}`,
     formatAuthModeForPrompt(auth),
     '',
+    '## Codebase (release under test)',
+    formatCodebaseContext(codebase),
+    '',
     '## Jira ticket',
     `- Key: ${ticket.key}`,
     `- Summary: ${ticket.summary}`,
@@ -130,15 +140,16 @@ function buildPrompt(
     prs.length ? prs.map(formatPrBlock).join('\n\n') : '(none found)',
     '',
     '## Your job',
-    'ALWAYS follow the numbered Steps to Reproduce above and compare against Expected results. Do not invent a shorter alternate check.',
-    'The PR only clarifies the fix — do not browse GitHub in the browser.',
+    'ALWAYS follow the numbered Steps to Reproduce above. Assume the issue is UI (or visible through the UI) — prove Expected on screen for the video, not via oc/API alone.',
+    'Match the release codebase above (routes, nav, labels, wizards). Do not expect main/newer-release UI. PR file paths describe that release tree — do not browse GitHub in the browser.',
     'UI: snapshot → find controls by visible button/link/menuitem text → click that ref. Do not use Tab/keyboard navigation to reach actions.',
     'If Description/STR/Expected mentions a modal, confirmation, warning, menu, or drawer: trigger it, then snapshot with target "[role=dialog]" / "[role=alertdialog]" / "[role=menu]" and validate against Expected. Full-page truncation is NOT BLOCKED — use a targeted overlay snapshot.',
-    'UI actions from the STR happen in the console; cluster prerequisites via oc. Adapt only names/namespaces.',
+    'oc = seed fixtures only; after seeding, open the Virtualization page/tab/modal and assert what the user would see. Do not substitute oc get for UI checks.',
+    'If the STR says to create/configure in the UI, use the console — not oc apply for that interactive step. Adapt only names/namespaces.',
     'If this is a non-priv or read-only scenario, you are already logged in via test-users. oc setup is kubeadmin — do not invent RoleBindings/users.',
     `Namespaced resources go in ${testNs} (never default). Create the ns with oc if missing. Names: pw-onqa-${ticketSlug}-<rand> (example: ${sampleName}).`,
-    'Use oc to seed whatever fixtures the STR presupposes (enough resources for the described actions). One retry on a stuck UI step, then continue or BLOCKED.',
-    'PASS/FAIL against Expected after completing the STR. Summary must list each STR step covered.',
+    'Seed with oc whatever the STR presupposes, then spend the run clicking through the UI. One retry on a stuck UI step, then continue or BLOCKED.',
+    'PASS only if Expected is confirmed in the console UI. Summary: plain English, one sentence per line (Setup / each STR step / Result) focused on what was visible.',
   ].join('\n');
 }
 
@@ -220,6 +231,8 @@ export async function validateTicket(options: {
   writeJira?: boolean;
   /** With --write-jira: also transition PASS tickets to Verified (default off). */
   markVerified?: boolean;
+  /** Stream EnMaaS capstone steps after the validation loop starts (default off). */
+  verbose?: boolean;
   onEvent?: (msg: string) => void;
 }): Promise<TicketOutcome> {
   const {
@@ -229,6 +242,7 @@ export async function validateTicket(options: {
     dryRun,
     writeJira = false,
     markVerified = false,
+    verbose = false,
     onEvent,
   } = options;
   const log = onEvent || (() => undefined);
@@ -300,14 +314,21 @@ export async function validateTicket(options: {
         : 'Logged in; sidebar closed',
     );
 
-    const prompt = buildPrompt(gate.ticket, gate.clusterEnv, prDetails, auth);
+    const codebase = resolveCodebaseContext({
+      clusterEnv: gate.clusterEnv,
+      prBaseBranches: prDetails.map((p) => p.baseBranch || '').filter(Boolean),
+      fixVersion,
+    });
+    log(`Codebase context: ${codebase.releaseBranch || 'unresolved'} (${codebase.source})`);
+    const prompt = buildPrompt(gate.ticket, gate.clusterEnv, prDetails, auth, codebase);
 
     log('Running EnMaaS validation loop (session-bound tools)');
     const result = await runEnmaasValidation({
       browserSession,
       userPrompt: prompt,
       ocTracker,
-      onEvent: log,
+      // Capstone agent steps only when --verbose; orchestrator setup/teardown always logs
+      onEvent: verbose ? log : undefined,
     });
 
     // One screenshot + one video — captured here, not by the agent
@@ -393,6 +414,7 @@ export async function validateFixVersion(options: {
   dryRun?: boolean;
   writeJira?: boolean;
   markVerified?: boolean;
+  verbose?: boolean;
   onEvent?: (msg: string) => void;
 }): Promise<TicketOutcome[]> {
   const fv = normalizeFixVersionName(options.fixVersion);
@@ -411,6 +433,7 @@ export async function validateFixVersion(options: {
         dryRun: options.dryRun,
         writeJira: options.writeJira,
         markVerified: options.markVerified,
+        verbose: options.verbose,
         onEvent: options.onEvent,
       }),
     );

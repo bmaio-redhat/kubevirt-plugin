@@ -172,7 +172,8 @@
     "test-playwright-headless": "bash -c 'export HEADLESS=true; exec ./scripts/run-playwright.sh \"$@\"' --",
     "test-playwright-tier1-nonpriv": "bash -c 'export HEADLESS=true NON_PRIV=1 TEST_USERNAME=test TEST_PASSWORD=test; exec ./scripts/run-playwright.sh --project=Tier1NonPriv \"$@\"' --",
     "test-playwright-tier2-nonpriv": "bash -c 'export HEADLESS=true NON_PRIV=1 TEST_USERNAME=test TEST_PASSWORD=test; exec ./scripts/run-playwright.sh --project=Tier2NonPriv \"$@\"' --",
-    "test-playwright-ui": "bash ./scripts/run-playwright.sh --ui"
+    "test-playwright-ui": "bash ./scripts/run-playwright.sh --ui",
+    "on-qa-validate": "TS_NODE_PROJECT=playwright/tsconfig.json node -r tsconfig-paths/register -r ts-node/register/transpile-only playwright/on-qa/cli.ts"
   },
   "version": "0.0.0",
   "overrides": {

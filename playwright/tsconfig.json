@@ -17,6 +17,7 @@
     "src/**/*.ts",
     "tests/**/*.ts",
     "project-dependencies/**/*.ts",
+    "on-qa/**/*.ts",
     "load-env.ts",
     "../playwright.config.ts"
   ]

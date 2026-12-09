@@ -240,3 +240,9 @@ npm run playwright-install
 npm run test-playwright-ui
 ./playwright-runner.sh auto playwright/tests/catalog/
 ```
+
+## ON_QA validation (agentic)
+
+Separate from the E2E suite: validates `ON_QA` Jira bugs on a live cluster via EnMaaS + `playwright-cli`.
+
+See **[on-qa/README.md](./on-qa/README.md)** for required dependencies (`oc`, `playwright-cli`, EnMaaS/Jira env), setup, and commands (`npm run on-qa-validate`).

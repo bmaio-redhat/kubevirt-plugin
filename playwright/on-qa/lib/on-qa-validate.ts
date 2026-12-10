@@ -22,7 +22,7 @@ import {
   type CodebaseContext,
 } from './codebase-context';
 import { getEnmaasModelLabel, getEnvDefaults, getJiraAuth } from './config';
-import { runEnmaasValidation, type ValidationResult } from './enmaas-agent';
+import { runEnmaasValidationSegmented, type ValidationResult } from './enmaas-agent';
 import { getPrDetails, type GithubPrDetails } from './github-client';
 import {
   addAttachment,
@@ -31,10 +31,13 @@ import {
   AI_VERIFIED_LABEL,
   ensureQaContact,
   extractStepsToReproduce,
+  formatVerifiedCloneBlock,
+  getVerifiedCloneContexts,
   normalizeFixVersionName,
   searchOnQaBugs,
   transitionToVerified,
   type JiraBug,
+  type VerifiedCloneContext,
 } from './jira-client';
 import {
   applyAuthToSessionConfig,
@@ -94,6 +97,7 @@ function buildPrompt(
   prs: GithubPrDetails[],
   auth: AuthMode,
   codebase: CodebaseContext,
+  verifiedClones: VerifiedCloneContext[] = [],
 ): string {
   const ticketSlug = ticket.key.toLowerCase().replace(/[^a-z0-9]/g, '');
   const sampleName = generateRandomName(`onqa-${ticketSlug}`);
@@ -136,11 +140,14 @@ function buildPrompt(
     '## Full description (Expected / Actual / context)',
     ticket.description || '(no description)',
     '',
+    formatVerifiedCloneBlock(verifiedClones),
+    '',
     '## GitHub PRs (merged)',
     prs.length ? prs.map(formatPrBlock).join('\n\n') : '(none found)',
     '',
     '## Your job',
     'ALWAYS follow the numbered Steps to Reproduce above. Assume the issue is UI (or visible through the UI) — prove Expected on screen for the video, not via oc/API alone.',
+    'If Verified clones are listed above, mirror their successful validation path (same pages/checks/modals) while still executing this ticket’s STR and Expected.',
     'Match the release codebase above (routes, nav, labels, wizards). Do not expect main/newer-release UI. PR file paths describe that release tree — do not browse GitHub in the browser.',
     'UI: snapshot → find controls by visible button/link/menuitem text → click that ref. Do not use Tab/keyboard navigation to reach actions.',
     'If Description/STR/Expected mentions a modal, confirmation, warning, menu, or drawer: trigger it, then snapshot with target "[role=dialog]" / "[role=alertdialog]" / "[role=menu]" and validate against Expected. Full-page truncation is NOT BLOCKED — use a targeted overlay snapshot.',
@@ -253,10 +260,21 @@ export async function validateTicket(options: {
   }
 
   if (dryRun) {
+    let cloneNote = '';
+    try {
+      const clones = await getVerifiedCloneContexts(ticketKey);
+      if (clones.length) {
+        cloneNote = `; verified clones to mirror: ${clones.map((c) => c.key).join(', ')}`;
+      }
+    } catch {
+      /* best effort */
+    }
     return {
       key: ticketKey,
       status: 'PASS',
-      reason: `dry-run: would validate with PRs ${gate.prs.map((p) => p.url).join(', ')}`,
+      reason: `dry-run: would validate with PRs ${gate.prs
+        .map((p) => p.url)
+        .join(', ')}${cloneNote}`,
       jiraWritten: false,
     };
   }
@@ -270,6 +288,17 @@ export async function validateTicket(options: {
   try {
     log('Fetching PR details for auth + validation brief');
     const prDetails = await Promise.all(gate.prs.map((p) => getPrDetails(p.number)));
+    let verifiedClones: VerifiedCloneContext[] = [];
+    try {
+      verifiedClones = await getVerifiedCloneContexts(ticketKey);
+      if (verifiedClones.length) {
+        log(
+          `Verified clones to mirror: ${verifiedClones.map((c) => c.key).join(', ')}`,
+        );
+      }
+    } catch (err) {
+      log(`Verified-clone lookup failed: ${(err as Error).message}`);
+    }
     const detected = detectRequiresNonPriv(gate.ticket, prDetails);
     const forceNonPriv =
       process.env.ON_QA_NON_PRIV === '1' || process.env.ON_QA_NON_PRIV?.toLowerCase() === 'true';
@@ -318,10 +347,17 @@ export async function validateTicket(options: {
       fixVersion,
     });
     log(`Codebase context: ${codebase.releaseBranch || 'unresolved'} (${codebase.source})`);
-    const prompt = buildPrompt(gate.ticket, gate.clusterEnv, prDetails, auth, codebase);
+    const prompt = buildPrompt(
+      gate.ticket,
+      gate.clusterEnv,
+      prDetails,
+      auth,
+      codebase,
+      verifiedClones,
+    );
 
-    log('Running EnMaaS validation loop (session-bound tools)');
-    const result = await runEnmaasValidation({
+    log('Running EnMaaS validation loop (session-bound tools, segmented on timeout)');
+    const result = await runEnmaasValidationSegmented({
       browserSession,
       userPrompt: prompt,
       ocTracker,

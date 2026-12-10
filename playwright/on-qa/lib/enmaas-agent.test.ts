@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import {
+  DEFAULT_MAX_SEGMENTS,
   DEFAULT_MAX_VALIDATION_MS,
   formatSignificantEvent,
+  isBudgetTimeoutResult,
+  mergeSegmentResults,
+  resolveMaxSegments,
   resolveMaxValidationMs,
+  type ValidationResult,
 } from './enmaas-agent';
 
 describe('resolveMaxValidationMs', () => {
@@ -30,6 +35,41 @@ describe('resolveMaxValidationMs', () => {
       if (prev != null) process.env.ON_QA_MAX_MS = prev;
       else delete process.env.ON_QA_MAX_MS;
     }
+  });
+});
+
+describe('resolveMaxSegments', () => {
+  it('defaults to 3 and caps at 10', () => {
+    const prev = process.env.ON_QA_MAX_SEGMENTS;
+    delete process.env.ON_QA_MAX_SEGMENTS;
+    try {
+      assert.equal(resolveMaxSegments(), DEFAULT_MAX_SEGMENTS);
+      assert.equal(resolveMaxSegments(99), 10);
+    } finally {
+      if (prev != null) process.env.ON_QA_MAX_SEGMENTS = prev;
+      else delete process.env.ON_QA_MAX_SEGMENTS;
+    }
+  });
+});
+
+describe('mergeSegmentResults', () => {
+  it('FAIL wins; PASS only if last is PASS; else BLOCKED', () => {
+    const timeout: ValidationResult = {
+      verdict: 'BLOCKED',
+      summary: 'seg1 timed out',
+      raw: 'timeout:900000',
+    };
+    const pass: ValidationResult = { verdict: 'PASS', summary: 'done', raw: '' };
+    const fail: ValidationResult = { verdict: 'FAIL', summary: 'broken', raw: '' };
+
+    assert.equal(isBudgetTimeoutResult(timeout), true);
+    assert.equal(isBudgetTimeoutResult(fail), false);
+
+    assert.equal(mergeSegmentResults([timeout, pass]).verdict, 'PASS');
+    assert.equal(mergeSegmentResults([timeout, fail]).verdict, 'FAIL');
+    assert.equal(mergeSegmentResults([pass, fail]).verdict, 'FAIL');
+    assert.equal(mergeSegmentResults([timeout, timeout]).verdict, 'BLOCKED');
+    assert.match(mergeSegmentResults([timeout, pass]).summary, /Segment 1/);
   });
 });
 

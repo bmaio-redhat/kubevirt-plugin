@@ -4,8 +4,9 @@ import {
   versionMatchesCluster,
   type ClusterEnv,
 } from './cluster-version';
+import { getJiraAuth } from './config';
 import { findMergedPrForTicket, type GithubPrSummary } from './github-client';
-import { getIssue, type JiraBug } from './jira-client';
+import { getIssue, hasForeignQaContact, type JiraBug } from './jira-client';
 import type { SessionConfig } from './types';
 
 export type GateResult =
@@ -28,6 +29,18 @@ export async function gateTicket(
 
   if (ticket.status !== 'ON_QA') {
     return { ok: false, ticket, reason: `Status is ${ticket.status}, expected ON_QA` };
+  }
+
+  const runnerEmail = getJiraAuth()?.email;
+  if (hasForeignQaContact(ticket, runnerEmail)) {
+    const who = ticket.qaContactEmail || ticket.qaContactAccountId || 'another user';
+    return {
+      ok: false,
+      ticket,
+      reason: `QA Contact is ${who} (not ${
+        runnerEmail || 'JIRA_EMAIL'
+      }) — skipping ON_QA agent validation`,
+    };
   }
 
   const targetId = fixVersionToClusterId(targetFixVersion);

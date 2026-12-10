@@ -1,5 +1,8 @@
 import { getJiraAuth } from "./config";
 
+/** Red Hat Jira "QA Contact" user-picker field. */
+export const QA_CONTACT_FIELD = 'customfield_10470';
+
 export interface JiraBug {
   key: string;
   summary: string;
@@ -7,7 +10,17 @@ export interface JiraBug {
   priority: string;
   fixVersions: string[];
   description?: string;
+  /** QA Contact email when present on the issue. */
+  qaContactEmail?: string | null;
+  /** QA Contact accountId when present (fallback when email is hidden). */
+  qaContactAccountId?: string | null;
 }
+
+type JiraUserField = {
+  accountId?: string;
+  emailAddress?: string;
+  displayName?: string;
+} | null;
 
 type JiraFields = {
   summary?: string;
@@ -15,6 +28,7 @@ type JiraFields = {
   priority?: { name?: string };
   fixVersions?: Array<{ name?: string }>;
   description?: unknown;
+  [QA_CONTACT_FIELD]?: JiraUserField;
 };
 
 function authHeaders(json = true): HeadersInit {
@@ -49,6 +63,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 function mapIssue(issue: { key: string; fields?: JiraFields }): JiraBug {
   const f = issue.fields || {};
+  const qa = f[QA_CONTACT_FIELD];
   return {
     key: issue.key,
     summary: f.summary || "",
@@ -56,6 +71,8 @@ function mapIssue(issue: { key: string; fields?: JiraFields }): JiraBug {
     priority: f.priority?.name || "",
     fixVersions: (f.fixVersions || []).map((v) => v.name || "").filter(Boolean),
     description: extractDescriptionText(f.description),
+    qaContactEmail: qa?.emailAddress || null,
+    qaContactAccountId: qa?.accountId || null,
   };
 }
 
@@ -153,7 +170,7 @@ export async function searchOnQaBugs(fixVersion: string, limit = 50): Promise<Ji
       `fixVersion = "${fv}"`,
     ].join(" AND ") + " ORDER BY key ASC";
 
-  const fields = "key,summary,status,priority,fixVersions,description";
+  const fields = `key,summary,status,priority,fixVersions,description,${QA_CONTACT_FIELD}`;
   const data = await request<{ issues?: Array<{ key: string; fields?: JiraFields }> }>(
     `/search/jql?jql=${encodeURIComponent(jql)}&fields=${fields}&maxResults=${limit}`,
   );
@@ -162,9 +179,199 @@ export async function searchOnQaBugs(fixVersion: string, limit = 50): Promise<Ji
 
 export async function getIssue(key: string): Promise<JiraBug> {
   const issue = await request<{ key: string; fields?: JiraFields }>(
-    `/issue/${encodeURIComponent(key)}?fields=key,summary,status,priority,fixVersions,description`,
+    `/issue/${encodeURIComponent(key)}?fields=key,summary,status,priority,fixVersions,description,${QA_CONTACT_FIELD}`,
   );
   return mapIssue(issue);
+}
+
+export type JiraIssueLinkRef = {
+  key: string;
+  summary: string;
+  status: string;
+  /** e.g. "clones" / "is cloned by" */
+  relation: string;
+};
+
+type RawIssueLink = {
+  type?: { name?: string; inward?: string; outward?: string };
+  inwardIssue?: { key?: string; fields?: { summary?: string; status?: { name?: string } } };
+  outwardIssue?: { key?: string; fields?: { summary?: string; status?: { name?: string } } };
+};
+
+/** True for Cloners / clone-style link types (not duplicates/blocks). */
+export function isCloneLinkType(link: {
+  type?: { name?: string; inward?: string; outward?: string };
+}): boolean {
+  const hay = [link.type?.name, link.type?.inward, link.type?.outward]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return /\bclon/.test(hay);
+}
+
+export function extractCloneLinks(issuelinks: RawIssueLink[] | undefined): JiraIssueLinkRef[] {
+  const out: JiraIssueLinkRef[] = [];
+  for (const link of issuelinks || []) {
+    if (!isCloneLinkType(link)) continue;
+    if (link.outwardIssue?.key) {
+      out.push({
+        key: link.outwardIssue.key,
+        summary: link.outwardIssue.fields?.summary || '',
+        status: link.outwardIssue.fields?.status?.name || '',
+        relation: link.type?.outward || 'clones',
+      });
+    }
+    if (link.inwardIssue?.key) {
+      out.push({
+        key: link.inwardIssue.key,
+        summary: link.inwardIssue.fields?.summary || '',
+        status: link.inwardIssue.fields?.status?.name || '',
+        relation: link.type?.inward || 'is cloned by',
+      });
+    }
+  }
+  return out;
+}
+
+export function isVerifiedStatus(status: string | null | undefined): boolean {
+  return /^verified$/i.test(String(status || '').trim());
+}
+
+export type VerifiedCloneContext = {
+  key: string;
+  summary: string;
+  status: string;
+  relation: string;
+  description: string;
+  steps: string[];
+  /** Recent comment bodies (newest first), already plain text. */
+  recentComments: string[];
+};
+
+async function listIssueComments(issueKey: string, max = 8): Promise<string[]> {
+  try {
+    const data = await request<{
+      comments?: Array<{ body?: unknown; created?: string }>;
+    }>(`/issue/${encodeURIComponent(issueKey)}/comment?orderBy=-created&maxResults=${max}`);
+    return (data.comments || [])
+      .map((c) => extractDescriptionText(c.body).trim())
+      .filter(Boolean)
+      .slice(0, max);
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Load clone links on `issueKey`, keep those already Verified, and pull STR +
+ * recent comments so the agent can mirror a successful validation path.
+ */
+export async function getVerifiedCloneContexts(
+  issueKey: string,
+  limit = 5,
+): Promise<VerifiedCloneContext[]> {
+  const issue = await request<{
+    fields?: { issuelinks?: RawIssueLink[] };
+  }>(`/issue/${encodeURIComponent(issueKey)}?fields=issuelinks`);
+
+  const clones = extractCloneLinks(issue.fields?.issuelinks).filter((c) =>
+    isVerifiedStatus(c.status),
+  );
+  const selected = clones.slice(0, limit);
+  const contexts: VerifiedCloneContext[] = [];
+
+  for (const clone of selected) {
+    try {
+      const full = await getIssue(clone.key);
+      const comments = await listIssueComments(clone.key, 6);
+      contexts.push({
+        key: clone.key,
+        summary: full.summary || clone.summary,
+        status: full.status || clone.status,
+        relation: clone.relation,
+        description: full.description || '',
+        steps: extractStepsToReproduce(full.description || ''),
+        recentComments: comments,
+      });
+    } catch {
+      contexts.push({
+        key: clone.key,
+        summary: clone.summary,
+        status: clone.status,
+        relation: clone.relation,
+        description: '',
+        steps: [],
+        recentComments: [],
+      });
+    }
+  }
+
+  return contexts;
+}
+
+export function formatVerifiedCloneBlock(clones: VerifiedCloneContext[]): string {
+  if (!clones.length) {
+    return [
+      '## Verified clones',
+      '(none — no Verified clone links on this ticket)',
+    ].join('\n');
+  }
+
+  const parts = [
+    '## Verified clones (mirror their validation approach)',
+    'These linked clones are already Verified. Prefer the same UI path / checks they used when adapting STR to this ticket (names/namespaces still follow this brief).',
+  ];
+
+  for (const c of clones) {
+    parts.push('');
+    parts.push(`### ${c.key} — ${c.summary}`);
+    parts.push(`Relation: ${c.relation} · Status: ${c.status}`);
+    if (c.steps.length) {
+      parts.push('Steps used on the clone:');
+      parts.push(...c.steps.map((s, i) => `${i + 1}. ${s}`));
+    } else if (c.description) {
+      parts.push('Clone description excerpt:');
+      parts.push(c.description.slice(0, 2500) + (c.description.length > 2500 ? '\n…(truncated)' : ''));
+    }
+    const useful = c.recentComments.filter(
+      (t) =>
+        /on_qa|validation|pass|fail|verified|steps? to reproduce|expected/i.test(t) ||
+        t.length > 80,
+    );
+    if (useful.length) {
+      parts.push('Recent comments (validation hints):');
+      for (const comment of useful.slice(0, 3)) {
+        parts.push('---');
+        parts.push(comment.slice(0, 1500) + (comment.length > 1500 ? '\n…(truncated)' : ''));
+      }
+    }
+  }
+
+  return parts.join('\n');
+}
+
+/**
+ * True when the issue already has a QA Contact that is not the ON_QA runner
+ * (JIRA_EMAIL). Empty QA Contact → false (runner may claim it later).
+ */
+export function hasForeignQaContact(
+  ticket: Pick<JiraBug, 'qaContactEmail' | 'qaContactAccountId'>,
+  runnerEmail: string | null | undefined,
+  runnerAccountId?: string | null,
+): boolean {
+  const contactEmail = ticket.qaContactEmail?.trim();
+  const contactId = ticket.qaContactAccountId?.trim();
+  if (!contactEmail && !contactId) return false;
+
+  const email = runnerEmail?.trim();
+  if (contactEmail && email) {
+    return contactEmail.toLowerCase() !== email.toLowerCase();
+  }
+  if (contactId && runnerAccountId) {
+    return contactId !== runnerAccountId;
+  }
+  // Assigned, but email hidden and no accountId to compare — do not skip
+  return false;
 }
 
 /** Keyword search used by module explorations (authenticated when creds exist). */
@@ -255,9 +462,6 @@ export async function addComment(issueKey: string, bodyText: string): Promise<vo
     body: JSON.stringify({ body: buildCommentAdf(bodyText) }),
   });
 }
-
-/** Red Hat Jira "QA Contact" user-picker field. */
-export const QA_CONTACT_FIELD = 'customfield_10470';
 
 async function resolveAccountIdByEmail(email: string): Promise<string | null> {
   const data = await request<Array<{ accountId?: string; emailAddress?: string }>>(

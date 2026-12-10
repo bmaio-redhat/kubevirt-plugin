@@ -3,8 +3,12 @@ import { describe, it } from 'node:test';
 
 import {
   buildCommentAdf,
+  extractCloneLinks,
   extractDescriptionText,
   extractStepsToReproduce,
+  hasForeignQaContact,
+  isCloneLinkType,
+  isVerifiedStatus,
   normalizeCommentParagraphs,
   normalizeFixVersionName,
   pickVerifiedTransitionId,
@@ -124,5 +128,84 @@ describe("pickVerifiedTransitionId", () => {
 
   it("returns null when missing", () => {
     assert.equal(pickVerifiedTransitionId([{ id: "1", name: "Done" }]), null);
+  });
+});
+
+describe('clone link helpers', () => {
+  it('detects Cloners link types and Verified status', () => {
+    assert.equal(
+      isCloneLinkType({ type: { name: 'Cloners', inward: 'is cloned by', outward: 'clones' } }),
+      true,
+    );
+    assert.equal(
+      isCloneLinkType({ type: { name: 'Blocks', inward: 'is blocked by', outward: 'blocks' } }),
+      false,
+    );
+    assert.equal(isVerifiedStatus('Verified'), true);
+    assert.equal(isVerifiedStatus('ON_QA'), false);
+  });
+
+  it('extracts clone issue refs from issuelinks', () => {
+    const links = extractCloneLinks([
+      {
+        type: { name: 'Cloners', inward: 'is cloned by', outward: 'clones' },
+        outwardIssue: {
+          key: 'CNV-1',
+          fields: { summary: 'older clone', status: { name: 'Verified' } },
+        },
+      },
+      {
+        type: { name: 'Blocks', outward: 'blocks' },
+        outwardIssue: {
+          key: 'CNV-2',
+          fields: { summary: 'blocker', status: { name: 'Verified' } },
+        },
+      },
+    ]);
+    assert.equal(links.length, 1);
+    assert.equal(links[0].key, 'CNV-1');
+    assert.equal(links[0].status, 'Verified');
+  });
+});
+
+describe('hasForeignQaContact', () => {
+  it('skips when QA Contact email differs from JIRA_EMAIL', () => {
+    assert.equal(
+      hasForeignQaContact(
+        { qaContactEmail: 'other@redhat.com', qaContactAccountId: 'acc-1' },
+        'me@redhat.com',
+      ),
+      true,
+    );
+  });
+
+  it('allows empty QA Contact or matching email', () => {
+    assert.equal(hasForeignQaContact({ qaContactEmail: null }, 'me@redhat.com'), false);
+    assert.equal(
+      hasForeignQaContact(
+        { qaContactEmail: 'Me@RedHat.com', qaContactAccountId: 'acc-me' },
+        'me@redhat.com',
+      ),
+      false,
+    );
+  });
+
+  it('compares accountIds when emails are unavailable', () => {
+    assert.equal(
+      hasForeignQaContact(
+        { qaContactEmail: null, qaContactAccountId: 'acc-other' },
+        'me@redhat.com',
+        'acc-me',
+      ),
+      true,
+    );
+    assert.equal(
+      hasForeignQaContact(
+        { qaContactEmail: null, qaContactAccountId: 'acc-me' },
+        'me@redhat.com',
+        'acc-me',
+      ),
+      false,
+    );
   });
 });

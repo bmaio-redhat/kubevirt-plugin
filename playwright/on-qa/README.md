@@ -112,7 +112,8 @@ By default, `[Action]` logs stop after `Running EnMaaS validation loop…` (setu
 | `TEST_USERNAME`, `TEST_PASSWORD`                    | Non-priv / read-only | Ensured via `test-users` IDP when needed                                        |
 | `ON_QA_NON_PRIV=1` / `ON_QA_READONLY=1`             | No                   | Force limited / view-only UI user                                               |
 | `ON_QA_RELEASE_BRANCH` / `ON_QA_CODE_REF`           | No                   | Force codebase context (e.g. `release-4.20`); else git / PR base / cluster OCP  |
-| `ON_QA_MAX_MS`                                      | No                   | Wall-clock budget per ticket (default `900000` = 15 min)                        |
+| `ON_QA_MAX_MS`                                      | No                   | Wall-clock budget **per segment** (default `900000` = 15 min)                   |
+| `ON_QA_MAX_SEGMENTS`                                | No                   | Continuation segments after a budget timeout (default `3`, max `10`)            |
 | `ON_QA_MAX_TURNS`                                   | No                   | Optional turn cap (default: safety ceiling only)                                |
 | `PLAYWRIGHT_VIEWPORT`                               | No                   | Default `1920x1080`                                                             |
 | `PLAYWRIGHT_BROWSER` / `PLAYWRIGHT_HEADED`          | No                   | Default chromium; headed via env if set                                         |
@@ -126,6 +127,8 @@ By default, `[Action]` logs stop after `Running EnMaaS validation loop…` (setu
 - **Non-priv / read-only:** detected from Jira/PR text (or forced via env). kubeadmin still drives `oc`; console opens as the limited user. Namespace RBAC includes `cluster-monitoring-view` for Prometheus.
 - **STR-first, UI-proof:** agent follows Steps to Reproduce; Expected must be confirmed in the console (video/snapshot), not via `oc` alone. `oc` seeds fixtures only. Modals/menus: after open, snapshot uses overlay targets (`[role=dialog]`, `[role=menu]`, …) so portal UI is not lost to full-page truncation.
 - **Release codebase:** brief includes the release tree under test (`release-X.Y` from env, git HEAD, PR base, or cluster OCP). Agent must match that branch’s UI — not main/newer.
-- **Budget:** over `ON_QA_MAX_MS` → `BLOCKED` (too complex). Slow load or snapshot truncation alone is not BLOCKED.
+- **QA Contact:** if the ticket already has a QA Contact whose email differs from `JIRA_EMAIL`, the ticket is **SKIPPED** (left for that assignee). Empty contact → proceed; runner may set QA Contact on write.
+- **Verified clones:** if the ticket has clone links already in Verified, their STR + recent validation comments are added to the brief so the agent mirrors that successful UI path.
+- **Budget / segments:** each segment has `ON_QA_MAX_MS`. On timeout the orchestrator starts a continuation segment (up to `ON_QA_MAX_SEGMENTS`) with prior `mark_step` progress so remaining STR can finish — not an immediate cold BLOCKED. Only after the last segment times out (or non-timeout BLOCKED) is the ticket left BLOCKED. Slow load or snapshot truncation alone is not BLOCKED.
 
 Artifacts (per ticket): `playwright/on-qa/.sessions/<TICKET>/evidence.png` and `validation.webm` (gitignored). Video chapters mark major steps; each `oc` call also paints a short on-page overlay with the command and stdout/stderr so fixture output is visible in the recording.

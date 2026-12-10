@@ -49,9 +49,10 @@ export function getJiraAuth(): { email: string; token: string; baseUrl: string }
 export function getEnvDefaults(): EnmaasEnv {
   return {
     consoleUrl: EnvVariables.webConsoleUrl,
-    enmaasBaseUrl: process.env.ENMAAS_BASE_URL || '',
-    enmaasApiKey: process.env.ENMAAS_API_KEY || '',
-    enmaasModel: process.env.ENMAAS_MODEL || '',
+    // Trim — a leading space in .env (e.g. " ENMAAS_BASE_URL=…") breaks fetch with "fetch failed"
+    enmaasBaseUrl: (process.env.ENMAAS_BASE_URL || '').trim(),
+    enmaasApiKey: (process.env.ENMAAS_API_KEY || '').trim(),
+    enmaasModel: (process.env.ENMAAS_MODEL || '').trim(),
   };
 }
 

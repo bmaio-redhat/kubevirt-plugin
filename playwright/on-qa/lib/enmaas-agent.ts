@@ -205,6 +205,7 @@ Auth: the orchestrator already logged you in (privileged kube:admin, OR non-priv
 
 Primary mandate — follow the ticket Steps to Reproduce with UI-first proof:
 - Parse the Jira description for Steps to Reproduce / How to reproduce / STR (and Expected/Actual). Those steps are the validation script — execute them in order.
+- If the brief lists Verified clone tickets, treat their STR / validation comments as a successful playbook: reuse the same UI pages, actions, and Expected checks (adapted to this ticket’s names/namespace). Do not ignore this ticket’s own STR — combine both.
 - Assume the bug is in (or surfaces through) the console UI. PASS/FAIL must be justified by what is visible in the browser (snapshot + video), not by oc/API field checks alone.
 - Use the PR only to clarify which UI/control changed and which URLs/selectors apply on the release codebase named in the brief — do NOT replace the STR with a shorter invented check, do NOT browse GitHub in the browser, and do NOT assume main/newer-release UX, labels, or routes.
 - For each STR step: perform it in the UI when the step is a console action. mark_step with the STR step title before each major step.
@@ -214,7 +215,7 @@ Primary mandate — follow the ticket Steps to Reproduce with UI-first proof:
 - Modals / dialogs / drawers / confirmations: if the description, STR, or Expected mentions a modal, confirmation, warning dialog, type-to-confirm, or similar overlay, you MUST trigger it (via the same action the STR describes), then snapshot with target "[role=dialog]" / "[role=alertdialog]" / "[role=menu]" while it is open, and validate its contents against Expected (title, body text, counts, checkboxes, confirm/cancel buttons, etc.). Do not stop at the page behind the modal — the modal is part of the validation. Close/cancel afterward unless Expected requires confirming.
 - Snapshot truncation is NOT product evidence: large list pages truncate mid-table; portals (menus/modals) live at the end of the tree. If a control or modal is missing from a full-page snapshot, call snapshot again with an overlay target — do NOT submit_verdict BLOCKED for truncation alone.
 - Adapt names/namespaces to the brief test namespace and pw-onqa-* naming; keep the STR intent.
-- Efficiency (without skipping STR): prefer goto deep-links when the STR names a page; one retry on a stuck click then continue or BLOCKED; no extra side explorations beyond the STR. Wall clock ~15 minutes — if the full STR cannot be completed in time, submit_verdict BLOCKED (too complex / timed out mid-STR) and list which steps completed.
+- Efficiency (without skipping STR): prefer goto deep-links when the STR names a page; one retry on a stuck click then continue or BLOCKED; no extra side explorations beyond the STR. Each segment has a wall-clock budget (~15 minutes). If time runs out, mark completed vs remaining clearly — the orchestrator may start a continuation segment for the rest.
 
 UI interaction rules (critical):
 - Always snapshot, then locate controls by visible accessible name/text in the snapshot (button "Delete", "Create", "Save", menuitem, link, switch, checkbox, etc.) and click that ref. Open overlays are listed under "### open overlays" first when present.
@@ -475,8 +476,11 @@ export function resolveMaxTurns(override?: number): number {
   return HARD_CEILING;
 }
 
-/** Wall-clock budget for one ticket (default 15 minutes). Override with ON_QA_MAX_MS. */
+/** Wall-clock budget per validation segment (default 15 minutes). Override with ON_QA_MAX_MS. */
 export const DEFAULT_MAX_VALIDATION_MS = 15 * 60 * 1000;
+
+/** Max continuation segments after a budget timeout (default 3). Override with ON_QA_MAX_SEGMENTS. */
+export const DEFAULT_MAX_SEGMENTS = 3;
 
 export function resolveMaxValidationMs(override?: number): number {
   if (override != null && Number.isFinite(override) && override > 0) {
@@ -490,14 +494,81 @@ export function resolveMaxValidationMs(override?: number): number {
   return DEFAULT_MAX_VALIDATION_MS;
 }
 
-function tooComplexResult(elapsedMs: number, budgetMs: number): ValidationResult {
+export function resolveMaxSegments(override?: number): number {
+  if (override != null && Number.isFinite(override) && override > 0) {
+    return Math.min(Math.floor(override), 10);
+  }
+  const fromEnv = process.env.ON_QA_MAX_SEGMENTS;
+  if (fromEnv && /^\d+$/.test(fromEnv)) {
+    const n = parseInt(fromEnv, 10);
+    if (n > 0) return Math.min(n, 10);
+  }
+  return DEFAULT_MAX_SEGMENTS;
+}
+
+export function isBudgetTimeoutResult(result: ValidationResult): boolean {
+  return result.verdict === 'BLOCKED' && String(result.raw || '').startsWith('timeout:');
+}
+
+function tooComplexResult(
+  elapsedMs: number,
+  budgetMs: number,
+  progressNotes: string[] = [],
+): ValidationResult {
   const elapsedSec = Math.round(elapsedMs / 1000);
   const budgetSec = Math.round(budgetMs / 1000);
+  const progress =
+    progressNotes.length > 0
+      ? `Completed so far:\n${progressNotes.map((n) => `- ${n}`).join('\n')}`
+      : 'No mark_step progress was recorded before the timeout.';
   return {
     verdict: 'BLOCKED',
-    summary: `Too complex for agentic validation — exceeded ${budgetSec}s wall-clock budget (${elapsedSec}s elapsed) without a PASS/FAIL verdict.`,
+    summary: [
+      `Segment timed out after ${elapsedSec}s (budget ${budgetSec}s) without PASS/FAIL.`,
+      progress,
+      'Remaining STR steps should continue in the next segment if available.',
+    ].join('\n'),
     raw: `timeout:${budgetMs}`,
   };
+}
+
+/** Merge per-segment summaries into one report. */
+export function mergeSegmentResults(segments: ValidationResult[]): ValidationResult {
+  if (segments.length === 0) {
+    return { verdict: 'BLOCKED', summary: 'No validation segments ran.', raw: '' };
+  }
+  const last = segments[segments.length - 1];
+  const body = segments
+    .map((s, i) => `### Segment ${i + 1} (${s.verdict})\n${s.summary}`)
+    .join('\n\n');
+  if (segments.some((s) => s.verdict === 'FAIL')) {
+    return { verdict: 'FAIL', summary: body, raw: last.raw };
+  }
+  if (last.verdict === 'PASS') {
+    return { verdict: 'PASS', summary: body, raw: last.raw };
+  }
+  return { verdict: 'BLOCKED', summary: body, raw: last.raw };
+}
+
+function buildContinuationPrompt(
+  basePrompt: string,
+  segmentIndex: number,
+  prior: ValidationResult[],
+): string {
+  const covered = prior
+    .map((p, i) => `Segment ${i + 1} (${p.verdict}):\n${p.summary}`)
+    .join('\n\n');
+  return [
+    basePrompt,
+    '',
+    `## Continuation segment ${segmentIndex}`,
+    'The previous segment hit the time budget. Do NOT redo finished setup or completed STR steps.',
+    'Continue only the remaining Steps to Reproduce and finish Expected checks in the UI.',
+    'Call mark_step for each remaining phase. Prefer a PASS/FAIL verdict this segment.',
+    '',
+    'Already covered:',
+    covered || '(no prior progress notes)',
+  ].join('\n');
 }
 
 /**
@@ -533,12 +604,13 @@ export async function runEnmaasValidation(options: {
   let nudgedForVerdict = false;
   let nudgedHalfway = false;
   let nudgedFinalMinute = false;
+  const progressNotes: string[] = [];
 
   for (let turn = 0; turn < maxTurns; turn++) {
     const elapsed = Date.now() - startedAt;
     if (Date.now() >= deadline) {
       options.onEvent?.(`EnMaaS time budget exhausted (${Math.round(elapsed / 1000)}s)`);
-      return tooComplexResult(elapsed, maxMs);
+      return tooComplexResult(elapsed, maxMs, progressNotes);
     }
 
     // Soft reminder every 15 turns — keep runs short
@@ -561,7 +633,7 @@ export async function runEnmaasValidation(options: {
       messages.push({
         role: 'user',
         content:
-          'Halfway through the time budget. Continue the remaining Steps to Reproduce only — no extras. If you cannot finish the STR in time, prepare to BLOCKED listing completed vs remaining steps.',
+          'Halfway through this segment budget. Finish the current STR phase cleanly and mark_step what is done. A continuation segment may pick up remaining steps if time runs out.',
       });
     }
     if (!nudgedFinalMinute && remaining <= 60_000) {
@@ -570,7 +642,7 @@ export async function runEnmaasValidation(options: {
       messages.push({
         role: 'user',
         content:
-          'Time budget nearly exhausted (15 min max). Call submit_verdict NOW against Expected if possible; otherwise BLOCKED (timed out mid-STR) with which steps completed.',
+          'Segment budget nearly exhausted. Call submit_verdict NOW with PASS/FAIL if Expected can be judged; otherwise BLOCKED listing completed vs remaining STR steps so a continuation segment can resume.',
       });
     }
     if (turn === maxTurns - 1) {
@@ -586,19 +658,28 @@ export async function runEnmaasValidation(options: {
     let compacted = compactMessages(messages);
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt === 1) compacted = compactMessages(messages, true);
-      res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${env.enmaasApiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model,
-          messages: compacted,
-          tools: TOOLS,
-          tool_choice: 'auto',
-        }),
-      });
+      try {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${env.enmaasApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            model,
+            messages: compacted,
+            tools: TOOLS,
+            tool_choice: 'auto',
+          }),
+        });
+      } catch (err) {
+        const e = err as { message?: string; cause?: { code?: string; message?: string } };
+        const cause = e.cause?.code || e.cause?.message || '';
+        lastErr = [e.message || 'fetch failed', cause].filter(Boolean).join(' — ');
+        res = null;
+        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+        continue;
+      }
       if (res.ok) break;
       lastErr = await res.text().catch(() => '');
       // Retry 400 once with aggressive truncation (oversized chat body)
@@ -609,12 +690,16 @@ export async function runEnmaasValidation(options: {
 
     if (!res?.ok) {
       const brief = lastErr.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
-      throw new Error(`EnMaaS chat failed (${res?.status}): ${brief}`);
+      throw new Error(
+        `EnMaaS chat failed (${res?.status ?? 'network'}) at ${endpoint}: ${brief}`,
+      );
     }
 
     const data = await res.json();
     const choice = data.choices?.[0]?.message as ChatMessage | undefined;
     if (!choice) throw new Error('EnMaaS returned empty message');
+    // Some models return content:null with tool_calls / reasoning — normalize for the chat log
+    if (choice.content == null) choice.content = '';
 
     messages.push(choice);
 
@@ -624,7 +709,7 @@ export async function runEnmaasValidation(options: {
           options.onEvent?.(
             `EnMaaS time budget exhausted (${Math.round((Date.now() - startedAt) / 1000)}s)`,
           );
-          return tooComplexResult(Date.now() - startedAt, maxMs);
+          return tooComplexResult(Date.now() - startedAt, maxMs, progressNotes);
         }
         let args: Record<string, unknown> = {};
         try {
@@ -641,6 +726,10 @@ export async function runEnmaasValidation(options: {
         );
         const significant = formatSignificantEvent(call.function.name, args, result.content);
         if (significant) options.onEvent?.(significant);
+        if (call.function.name === 'mark_step') {
+          const note = formatSignificantEvent('mark_step', args) || String(args.title || '');
+          if (note) progressNotes.push(note);
+        }
         messages.push({
           role: 'tool',
           tool_call_id: call.id,
@@ -674,4 +763,62 @@ export async function runEnmaasValidation(options: {
     summary: `Exceeded max turns (${maxTurns}) without verdict`,
     raw: '',
   };
+}
+
+/**
+ * Run validation in wall-clock segments. On budget timeout, continue remaining
+ * STR work in a fresh segment (up to ON_QA_MAX_SEGMENTS) instead of stopping cold.
+ */
+export async function runEnmaasValidationSegmented(options: {
+  browserSession: string;
+  userPrompt: string;
+  ocTracker?: OcCleanupTracker;
+  maxTurns?: number;
+  maxMs?: number;
+  maxSegments?: number;
+  onEvent?: (msg: string) => void;
+}): Promise<ValidationResult> {
+  const maxSegments = resolveMaxSegments(options.maxSegments);
+  const segmentResults: ValidationResult[] = [];
+
+  for (let seg = 1; seg <= maxSegments; seg++) {
+    options.onEvent?.(
+      seg === 1
+        ? `validation segment ${seg}/${maxSegments}`
+        : `continuation segment ${seg}/${maxSegments} (prior segment timed out)`,
+    );
+
+    const userPrompt =
+      seg === 1
+        ? options.userPrompt
+        : buildContinuationPrompt(options.userPrompt, seg, segmentResults);
+
+    const result = await runEnmaasValidation({
+      browserSession: options.browserSession,
+      userPrompt,
+      ocTracker: options.ocTracker,
+      maxTurns: options.maxTurns,
+      maxMs: options.maxMs,
+      onEvent: options.onEvent,
+    });
+    segmentResults.push(result);
+
+    if (result.verdict === 'PASS' || result.verdict === 'FAIL') {
+      return mergeSegmentResults(segmentResults);
+    }
+
+    if (isBudgetTimeoutResult(result) && seg < maxSegments) {
+      markVideoChapter(
+        options.browserSession,
+        `segment ${seg} timed out — continuing`,
+        result.summary.slice(0, 400),
+        3500,
+      );
+      continue;
+    }
+
+    return mergeSegmentResults(segmentResults);
+  }
+
+  return mergeSegmentResults(segmentResults);
 }

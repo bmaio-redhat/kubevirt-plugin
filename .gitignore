@@ -8,12 +8,15 @@ dist
 .env.local
 /coverage
 /gui-test-screenshots
-cypress/gui-test-screenshots
-cypress/cypress-a11y-report.json
 # Playwright - ignore all test results (artifacts, traces, reports)
 playwright/test-results/
 allure-results/
 playwright/.auth/
+playwright/on-qa/.sessions/
+playwright/on-qa/.playwright/
+playwright/on-qa/fixtures/*.img
+playwright/on-qa/fixtures/*.iso
+playwright/on-qa/fixtures/*.qcow2
 .playwright-mcp
 .playwright-cli/
 .kubeconfigs/
@@ -36,6 +39,6 @@ ci-scripts/generated/
 .cursor/rules/personal-*.mdc
 test-results/
 
-# Ignore Claude Code local settings
-.claude/settings.local.json
-junit-results/junit.xml
+# Local Claude / agent tooling (not shared)
+.claude/
+junit-results/

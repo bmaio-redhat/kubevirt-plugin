@@ -24,14 +24,10 @@ type KubeApiFetchResult = {
  * Node built-in HTTP(S) fetch for kube API.
  * Avoids the `undici` package so CI still works after `git clean -fdx` / partial installs.
  */
-/** Per-request deadline so hung kube API calls can fail into teardown fallbacks. */
-const KUBE_API_REQUEST_TIMEOUT_MS = 30_000;
-
 function kubeApiFetch(
   url: string,
   init: KubeApiFetchInit,
   insecureSkipTlsVerify: boolean,
-  timeoutMs: number = KUBE_API_REQUEST_TIMEOUT_MS,
 ): Promise<KubeApiFetchResult> {
   return new Promise((resolve, reject) => {
     let parsed: URL;
@@ -64,7 +60,6 @@ function kubeApiFetch(
           chunks.push(chunk);
         });
         response.on('end', () => {
-          clearTimeout(deadline);
           const status = response.statusCode ?? 0;
           const body = Buffer.concat(chunks).toString('utf8');
           resolve({
@@ -76,14 +71,7 @@ function kubeApiFetch(
       },
     );
 
-    // Total request deadline (not idle timeout — setTimeout on the request resets on data).
-    const deadline = setTimeout(() => {
-      request.destroy(new Error(`kube API request timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    request.on('error', (error) => {
-      clearTimeout(deadline);
-      reject(error);
-    });
+    request.on('error', reject);
     if (init.body !== undefined) {
       request.write(init.body);
     }
@@ -103,6 +91,7 @@ interface KubeconfigDocument {
     name: string;
   }>;
   contexts: Array<{ context: { cluster: string; user: string }; name: string }>;
+  'current-context'?: string;
   users: Array<{ name: string; user: { token?: string } }>;
 }
 
@@ -110,9 +99,24 @@ export function normalizeClusterUrl(url: string): string {
   return url.replace(/\/$/, '');
 }
 
-/** True when the kubeconfig has a context whose API server matches `clusterUrl`. */
+/** API server of the kubeconfig's current-context (what `oc` actually uses). */
+export function kubeconfigActiveClusterUrl(kubeconfigPath: string): string | undefined {
+  const doc = yaml.load(fs.readFileSync(kubeconfigPath, 'utf8')) as KubeconfigDocument;
+  const ctxName = doc['current-context'];
+  if (!ctxName) return undefined;
+  const ctx = doc.contexts?.find((c) => c.name === ctxName)?.context;
+  const server = doc.clusters?.find((c) => c.name === ctx?.cluster)?.cluster?.server;
+  return server ? normalizeClusterUrl(server) : undefined;
+}
+
+/**
+ * True when the kubeconfig's *current-context* targets `clusterUrl`.
+ * Multi-cluster kubeconfigs often still contain an older cluster; matching any
+ * context is not enough — `oc` follows current-context only.
+ */
 export function kubeconfigMatchesClusterUrl(kubeconfigPath: string, clusterUrl: string): boolean {
-  return resolveClusterApiAuthFromFile(kubeconfigPath, clusterUrl) !== undefined;
+  const active = kubeconfigActiveClusterUrl(kubeconfigPath);
+  return Boolean(active && active === normalizeClusterUrl(clusterUrl));
 }
 
 function resolveClusterApiAuthFromFile(
@@ -149,22 +153,14 @@ export function resolveClusterApiAuth(kubeconfigPath?: string): ClusterApiAuth |
   }
   const expected = EnvVariables.clusterUrl || undefined;
   const auth = resolveClusterApiAuthFromFile(path, expected);
-  if (auth) {
-    return auth;
-  }
-  // Explicit kubeconfig (CI `/tmp/kubeconfig`, teardown) may use a server URL that does not
-  // match derived CLUSTER_URL — still prefer any authenticated context from that file.
-  if (kubeconfigPath) {
-    return resolveClusterApiAuthFromFile(path);
-  }
-  if (expected) {
+  if (expected && !auth) {
     throw new Error(
       `No kubeconfig context for CLUSTER_URL (${normalizeClusterUrl(
         expected,
       )}) at ${path}. Re-run global setup with OPENSHIFT_PASSWORD (kubeadmin oc login).`,
     );
   }
-  return resolveClusterApiAuthFromFile(path);
+  return auth ?? resolveClusterApiAuthFromFile(path);
 }
 
 export interface ClusterKubernetesResponse {

@@ -91,6 +91,7 @@ interface KubeconfigDocument {
     name: string;
   }>;
   contexts: Array<{ context: { cluster: string; user: string }; name: string }>;
+  'current-context'?: string;
   users: Array<{ name: string; user: { token?: string } }>;
 }
 
@@ -98,9 +99,24 @@ export function normalizeClusterUrl(url: string): string {
   return url.replace(/\/$/, '');
 }
 
-/** True when the kubeconfig has a context whose API server matches `clusterUrl`. */
+/** API server of the kubeconfig's current-context (what `oc` actually uses). */
+export function kubeconfigActiveClusterUrl(kubeconfigPath: string): string | undefined {
+  const doc = yaml.load(fs.readFileSync(kubeconfigPath, 'utf8')) as KubeconfigDocument;
+  const ctxName = doc['current-context'];
+  if (!ctxName) return undefined;
+  const ctx = doc.contexts?.find((c) => c.name === ctxName)?.context;
+  const server = doc.clusters?.find((c) => c.name === ctx?.cluster)?.cluster?.server;
+  return server ? normalizeClusterUrl(server) : undefined;
+}
+
+/**
+ * True when the kubeconfig's *current-context* targets `clusterUrl`.
+ * Multi-cluster kubeconfigs often still contain an older cluster; matching any
+ * context is not enough — `oc` follows current-context only.
+ */
 export function kubeconfigMatchesClusterUrl(kubeconfigPath: string, clusterUrl: string): boolean {
-  return resolveClusterApiAuthFromFile(kubeconfigPath, clusterUrl) !== undefined;
+  const active = kubeconfigActiveClusterUrl(kubeconfigPath);
+  return Boolean(active && active === normalizeClusterUrl(clusterUrl));
 }
 
 function resolveClusterApiAuthFromFile(

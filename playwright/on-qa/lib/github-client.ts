@@ -1,0 +1,285 @@
+const GITHUB_API = "https://api.github.com";
+
+function getHeaders(): HeadersInit {
+  const headers: HeadersInit = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  return headers;
+}
+
+function getRepo(): string {
+  return process.env.GITHUB_REPO || "kubevirt-ui/kubevirt-plugin";
+}
+
+export interface GithubPrSummary {
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  mergedAt: string | null;
+  url: string;
+}
+
+export async function searchModulePRs(keywords: string[]): Promise<GithubPrSummary[]> {
+  const repo = getRepo();
+  const thirtyDaysAgo = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+  const queryParts = keywords.map((k) => `"${k}"`).join(" OR ");
+  const q = `repo:${repo} is:pr (${queryParts}) (is:open OR merged:>=${thirtyDaysAgo})`;
+  const url = `${GITHUB_API}/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=10`;
+
+  try {
+    const res = await fetch(url, { headers: getHeaders() });
+    if (!res.ok) return [];
+
+    const data = await res.json();
+    return (data.items || []).map((item: Record<string, unknown>) => ({
+      number: item.number as number,
+      title: item.title as string,
+      state: (item.pull_request as Record<string, unknown>)?.merged_at ? "merged" : (item.state as string),
+      author: (item.user as { login: string })?.login || "",
+      mergedAt: ((item.pull_request as Record<string, unknown>)?.merged_at as string) || null,
+      url: item.html_url as string,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export async function findMergedPrForTicket(ticketKey: string): Promise<GithubPrSummary[]> {
+  const repo = getRepo();
+  const q = `repo:${repo} is:pr is:merged ${ticketKey}`;
+  const url = `${GITHUB_API}/search/issues?q=${encodeURIComponent(q)}&sort=updated&order=desc&per_page=10`;
+
+  const res = await fetch(url, { headers: getHeaders() });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`GitHub search failed (${res.status}): ${text}`);
+  }
+
+  const data = await res.json();
+  return (data.items || []).map((item: Record<string, unknown>) => ({
+    number: item.number as number,
+    title: item.title as string,
+    state: "merged",
+    author: (item.user as { login: string })?.login || "",
+    mergedAt: ((item.pull_request as Record<string, unknown>)?.merged_at as string) || null,
+    url: item.html_url as string,
+  }));
+}
+
+export interface GithubPrFileChange {
+  filename: string;
+  status?: string;
+  additions?: number;
+  deletions?: number;
+  patch?: string;
+}
+
+export type GithubPrDetails = GithubPrSummary & {
+  body: string;
+  files: string[];
+  fileChanges?: GithubPrFileChange[];
+  /** Branch the PR merged into (e.g. release-4.22, release-5.0, main). */
+  baseBranch: string | null;
+  /** Merge / squash commit SHA on the base branch when merged. */
+  mergeCommitSha?: string | null;
+};
+
+/**
+ * True when a path is plugin UI/functionality-relevant: repo-root `src/…`
+ * (not `playwright/src/`) or root `package.json` (deps / plugin wiring).
+ */
+export function touchesPluginSrc(file: string): boolean {
+  const path = String(file || '')
+    .replace(/^\.\//, '')
+    .trim();
+  return path === 'src' || path.startsWith('src/') || path === 'package.json';
+}
+
+const DEP_MANIFEST_RE = /^(package\.json|package-lock\.json|yarn\.lock|pnpm-lock\.yaml)$/;
+
+/** True when linked PR file lists are only dependency manifests (package.json ± lockfile). */
+export function isDependencyManifestPr(prs: Array<{ files?: string[] }>): boolean {
+  const files = [
+    ...new Set(
+      prs
+        .flatMap((p) => p.files || [])
+        .map((f) =>
+          String(f || '')
+            .replace(/^\.\//, '')
+            .trim(),
+        )
+        .filter(Boolean),
+    ),
+  ];
+  if (files.length === 0) return false;
+  return files.every((f) => DEP_MANIFEST_RE.test(f)) && files.includes('package.json');
+}
+
+export function formatDependencyBumpGuide(): string {
+  return [
+    '## Dependency / package.json bump — UI stability smoke',
+    'This linked PR only changes package manifests (e.g. SDK bump). Validation is a smoke of the surfaces the ticket/fix names — typically Fleet Virtualization VM list + details on the hub when the fix is cluster-proxy / multicluster.',
+    'PASS when those pages load without the bug (no persistent cluster-proxy / blank / error blocking) and a basic Actions path still works if STR mentions it.',
+    'Do NOT submit Unable-to-test only because a “large ACM / many clusters” load cannot be fully reproduced — hub Fleet smoke proving stability is enough; mark "Adjusted for cluster: dep-bump UI smoke".',
+    'Do not invent Delete owned-resources or unrelated STR families unless Jira STR explicitly requires them.',
+  ].join('\n');
+}
+
+/**
+ * Skip ON_QA only when every linked PR with a file list avoids plugin `src/` and
+ * root `package.json`. Multi-PR tickets: pass if **at least one** PR touches either.
+ * Returns null when file lists are unavailable (fail-open).
+ */
+export function skipReasonIfNoPluginSrcChanges(
+  prs: Array<{ number: number; files: string[] }>,
+): string | null {
+  const withFiles = prs.filter((p) => (p.files || []).length > 0);
+  if (withFiles.length === 0) return null;
+  if (withFiles.some((p) => (p.files || []).some(touchesPluginSrc))) return null;
+  const listed = withFiles.map((p) => `#${p.number}`).join(', ');
+  return (
+    `None of linked PR(s) ${listed} modify src/ or package.json (no UI/functionality changes) — ` +
+    'skipping ON_QA validation'
+  );
+}
+
+/** Full PR body + changed paths + patches for functionality-driven validation. */
+export async function getPrDetails(prNumber: number): Promise<GithubPrDetails> {
+  const repo = getRepo();
+  const headers = getHeaders();
+
+  const [prRes, filesRes] = await Promise.all([
+    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}`, { headers }),
+    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100`, { headers }),
+  ]);
+
+  if (!prRes.ok) {
+    const text = await prRes.text().catch(() => "");
+    throw new Error(`GitHub PR ${prNumber} failed (${prRes.status}): ${text}`);
+  }
+
+  const pr = await prRes.json();
+  const rawFiles = filesRes.ok
+    ? ((await filesRes.json()) as Array<{
+        filename: string;
+        status?: string;
+        additions?: number;
+        deletions?: number;
+        patch?: string;
+      }>)
+    : [];
+  const fileChanges: GithubPrFileChange[] = rawFiles.map((f) => ({
+    filename: f.filename,
+    status: f.status,
+    additions: f.additions,
+    deletions: f.deletions,
+    patch: f.patch,
+  }));
+  const files = fileChanges.map((f) => f.filename);
+
+  return {
+    number: pr.number as number,
+    title: (pr.title as string) || "",
+    state: pr.merged_at ? "merged" : (pr.state as string),
+    author: (pr.user as { login: string })?.login || "",
+    mergedAt: (pr.merged_at as string) || null,
+    url: pr.html_url as string,
+    body: ((pr.body as string) || "").trim(),
+    files,
+    fileChanges,
+    baseBranch: (pr.base as { ref?: string } | undefined)?.ref || null,
+    mergeCommitSha: (pr.merge_commit_sha as string | undefined) || null,
+  };
+}
+
+/** Return the current HEAD commit SHA of `branch` on GitHub, or null if the branch does not exist (404). */
+export async function getBranchHeadSha(
+  branch: string,
+): Promise<{ exists: boolean; sha: string | null; apiReachable: boolean }> {
+  const repo = getRepo();
+  try {
+    const res = await fetch(
+      `${GITHUB_API}/repos/${repo}/branches/${encodeURIComponent(branch)}`,
+      { headers: getHeaders(), signal: AbortSignal.timeout(10_000) },
+    );
+    if (res.status === 404) {
+      return { exists: false, sha: null, apiReachable: true };
+    }
+    if (!res.ok) {
+      return { exists: false, sha: null, apiReachable: false };
+    }
+    const data = (await res.json()) as { commit?: { sha?: string } };
+    return {
+      exists: true,
+      sha: data.commit?.sha || null,
+      apiReachable: true,
+    };
+  } catch {
+    return { exists: false, sha: null, apiReachable: false };
+  }
+}
+
+/**
+ * Check via GitHub Compare API whether `commitSha` is contained in `branch` history.
+ * Compare `{branch}...{commitSha}` returns status `identical` or `behind` when `branch` contains `commitSha`.
+ */
+export async function isCommitInGithubBranch(
+  branch: string,
+  commitSha: string,
+): Promise<'present' | 'missing' | 'unknown'> {
+  const repo = getRepo();
+  try {
+    const res = await fetch(
+      `${GITHUB_API}/repos/${repo}/compare/${encodeURIComponent(branch)}...${encodeURIComponent(commitSha)}`,
+      { headers: getHeaders(), signal: AbortSignal.timeout(10_000) },
+    );
+    if (res.status === 404) return 'missing';
+    if (!res.ok) return 'unknown';
+    const data = (await res.json()) as { status?: string };
+    if (data.status === 'identical' || data.status === 'behind') {
+      return 'present';
+    }
+    if (data.status === 'ahead' || data.status === 'diverged') {
+      return 'missing';
+    }
+    return 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** Read UTF-8 file contents at a specific branch/ref on GitHub (null if missing or unreachable). */
+export async function getGithubFileAtRef(
+  filePath: string,
+  ref: string,
+): Promise<{ status: 'ok'; content: string } | { status: 'not_found' } | { status: 'unavailable' }> {
+  const repo = getRepo();
+  const encodedPath = filePath
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+  try {
+    const res = await fetch(
+      `${GITHUB_API}/repos/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+      { headers: getHeaders(), signal: AbortSignal.timeout(10_000) },
+    );
+    if (res.status === 404) return { status: 'not_found' };
+    if (!res.ok) return { status: 'unavailable' };
+    const data = (await res.json()) as { content?: string; encoding?: string };
+    if (data.encoding === 'base64' && typeof data.content === 'string') {
+      return {
+        status: 'ok',
+        content: Buffer.from(data.content.replace(/\s+/g, ''), 'base64').toString('utf-8'),
+      };
+    }
+    return { status: 'unavailable' };
+  } catch {
+    return { status: 'unavailable' };
+  }
+}

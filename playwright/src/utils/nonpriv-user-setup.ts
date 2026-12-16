@@ -164,6 +164,19 @@ export function ensureNonPrivUserExists(
   return changed;
 }
 
+/**
+ * Secret updates alone often do not remount into oauth-openshift pods.
+ * Restart so the new htpasswd file is actually served.
+ */
+export function restartOAuthServers(kubeconfig: string): void {
+  logger.info(`Restarting oauth-openshift in ${OAUTH_AUTH_NS} to pick up htpasswd changes...`);
+  runOcCommand(
+    `oc rollout restart deployment/oauth-openshift -n ${OAUTH_AUTH_NS}`,
+    kubeconfig,
+    MINUTE,
+  );
+}
+
 /** Wait for OAuth server deployment after IDP/htpasswd changes. */
 export async function waitForOAuthRollout(
   kubeconfig: string,

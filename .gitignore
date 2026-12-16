@@ -13,6 +13,8 @@ playwright/test-results/
 allure-results/
 junit-results/
 playwright/.auth/
+playwright/on-qa/.sessions/
+playwright/on-qa/.playwright/
 .playwright-mcp
 .playwright-cli/
 .playwright/

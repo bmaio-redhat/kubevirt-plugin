@@ -168,7 +168,12 @@ async function writeJiraResult(
     /** Transition to Verified on PASS — off unless --mark-verified. */
     markVerified?: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
+  // Only comment/attach on PASS — avoid Jira spam on non-PASS outcomes.
+  if (result.verdict !== 'PASS') {
+    return false;
+  }
+
   // Newlines → separate Jira paragraphs (with gaps) via buildCommentAdf
   const lines = [
     `ON_QA automated validation: ${result.verdict}`,
@@ -209,18 +214,18 @@ async function writeJiraResult(
     console.warn(`[on-qa] no local artifacts to attach for ${ticketKey}`);
   }
 
-  if (result.verdict === 'PASS') {
-    try {
-      const labeled = await addIssueLabel(ticketKey, AI_VERIFIED_LABEL);
-      if (labeled) console.log(`[on-qa] added label ${AI_VERIFIED_LABEL} to ${ticketKey}`);
-    } catch (err) {
-      console.error(`[on-qa] label ${AI_VERIFIED_LABEL} failed:`, (err as Error).message);
-    }
-    if (meta.markVerified) {
-      await transitionToVerified(ticketKey);
-      console.log(`[on-qa] transitioned ${ticketKey} to Verified`);
-    }
+  try {
+    const labeled = await addIssueLabel(ticketKey, AI_VERIFIED_LABEL);
+    if (labeled) console.log(`[on-qa] added label ${AI_VERIFIED_LABEL} to ${ticketKey}`);
+  } catch (err) {
+    console.error(`[on-qa] label ${AI_VERIFIED_LABEL} failed:`, (err as Error).message);
   }
+  if (meta.markVerified) {
+    await transitionToVerified(ticketKey);
+    console.log(`[on-qa] transitioned ${ticketKey} to Verified`);
+  }
+
+  return true;
 }
 
 export async function validateTicket(options: {
@@ -370,13 +375,12 @@ export async function validateTicket(options: {
       if (!getJiraAuth()) {
         throw new Error('--write-jira requires JIRA_EMAIL and JIRA_API_TOKEN');
       }
-      await writeJiraResult(ticketKey, result, {
+      jiraWritten = await writeJiraResult(ticketKey, result, {
         clusterEnv: gate.clusterEnv,
         screenshotPath: usableFile(shot),
         videoPath: usableFile(videoPath),
         markVerified,
       });
-      jiraWritten = true;
     }
 
     return {

@@ -247,15 +247,33 @@ export function isAllow499Enabled(flag?: boolean): boolean {
   return raw === '1' || raw.toLowerCase() === 'true';
 }
 
+/** Bypass Version Explorer brew membership; release-branch merge check still required upstream. */
+export function isSkipBundleEnabled(flag?: boolean): boolean {
+  if (flag) return true;
+  const raw = process.env.ON_QA_SKIP_BUNDLE || '';
+  return raw === '1' || raw.toLowerCase() === 'true';
+}
+
 export async function verifyPrsInCnvBundle(options: {
   prs: GithubPrDetails[];
   cnvVersion?: string;
   clusterEnv?: ClusterEnv;
   /** Keep testing when PR is only on v4.99 (not yet on a release brew build). */
   allow499?: boolean;
+  /** Skip brew/explorer membership; caller must still verify PR code is on the target branch. */
+  skipBundle?: boolean;
   onEvent?: (msg: string) => void;
 }): Promise<CnvBundleCheckResult> {
   const allow499 = isAllow499Enabled(options.allow499);
+  if (isSkipBundleEnabled(options.skipBundle)) {
+    const matchedPrNumbers = options.prs.map((p) => p.number);
+    return {
+      ok: true,
+      matchedPrNumbers,
+      summary:
+        'CNV bundle check skipped (--skip-bundle / ON_QA_SKIP_BUNDLE) — still requires PR merged on target release branch',
+    };
+  }
   const underTest = resolveUnderTestBundleId(options);
   if (!underTest) {
     return {

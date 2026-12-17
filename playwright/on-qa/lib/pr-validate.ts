@@ -178,14 +178,13 @@ export async function validatePullRequests(options: {
         if (!getJiraAuth()) {
           throw new Error('--write-jira requires JIRA_EMAIL and JIRA_API_TOKEN');
         }
-        await writeJiraResult(linkedTicketKey, result, {
+        jiraWritten = await writeJiraResult(linkedTicketKey, result, {
           clusterEnv: sharedClusterEnv,
           videoPath,
           screenshotPath,
           fixVersion,
           markVerified,
         });
-        jiraWritten = true;
       }
 
       outcomes.push({

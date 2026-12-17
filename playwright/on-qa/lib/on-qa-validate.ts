@@ -71,7 +71,6 @@ import {
   needsSimplifiedHeavySetup,
   formatVerifiedCloneBlock,
   getVerifiedCloneContexts,
-  MODIFIED_AI_CHECK_LABEL,
   normalizeFixVersionName,
   searchOnQaBugs,
   transitionToOnQa,
@@ -486,30 +485,18 @@ export async function writeJiraResult(
     ticketStatus?: string;
     markVerified?: boolean;
   },
-): Promise<void> {
+): Promise<boolean> {
+  // Only comment/attach on PASS — FAIL/SKIPPED/BLOCKED/etc. stay quiet to avoid Jira spam.
+  if (result.verdict !== 'PASS') {
+    return false;
+  }
+
   const isModified = /^modified$/i.test(String(meta.ticketStatus || '').trim());
   const clusterSummary = formatSummaryClusterLabel(
     meta.clusterEnv,
     meta.cnvVersion,
     meta.fixVersion,
   );
-
-  if (isModified && result.verdict !== 'PASS') {
-    const lines = [
-      'MODIFIED automated check: Not testable on current cluster (fix may not be deployed yet).',
-      `Cluster: ${clusterSummary}`,
-      `Runner: EnMaaS (${getEnmaasModelLabel()})`,
-      'Summary: Not testable — leaving status in MODIFIED.',
-    ];
-    await addComment(ticketKey, lines.join('\n'));
-    try {
-      const labeled = await addIssueLabel(ticketKey, MODIFIED_AI_CHECK_LABEL);
-      if (labeled) console.log(`[on-qa] added label ${MODIFIED_AI_CHECK_LABEL} to ${ticketKey}`);
-    } catch (err) {
-      console.error(`[on-qa] label ${MODIFIED_AI_CHECK_LABEL} failed:`, (err as Error).message);
-    }
-    return;
-  }
 
   const statusTag = meta.ticketStatus ? ` (${meta.ticketStatus})` : '';
   const lines = [
@@ -572,21 +559,20 @@ export async function writeJiraResult(
     console.warn(`[on-qa] no local artifacts to attach for ${ticketKey}`);
   }
 
-  if (result.verdict === 'PASS') {
-    try {
-      const labeled = await addIssueLabel(ticketKey, AI_VERIFIED_LABEL);
-      if (labeled) console.log(`[on-qa] added label ${AI_VERIFIED_LABEL} to ${ticketKey}`);
-    } catch (err) {
-      console.error(`[on-qa] label ${AI_VERIFIED_LABEL} failed:`, (err as Error).message);
-    }
-    if (isModified) {
-      await transitionToOnQa(ticketKey);
-      console.log(`[on-qa] transitioned ${ticketKey} from MODIFIED to ON_QA`);
-    } else if (meta.markVerified) {
-      await transitionToVerified(ticketKey);
-      console.log(`[on-qa] transitioned ${ticketKey} to Verified`);
-    }
+  try {
+    const labeled = await addIssueLabel(ticketKey, AI_VERIFIED_LABEL);
+    if (labeled) console.log(`[on-qa] added label ${AI_VERIFIED_LABEL} to ${ticketKey}`);
+  } catch (err) {
+    console.error(`[on-qa] label ${AI_VERIFIED_LABEL} failed:`, (err as Error).message);
   }
+  if (isModified) {
+    await transitionToOnQa(ticketKey);
+    console.log(`[on-qa] transitioned ${ticketKey} from MODIFIED to ON_QA`);
+  } else if (meta.markVerified) {
+    await transitionToVerified(ticketKey);
+    console.log(`[on-qa] transitioned ${ticketKey} to Verified`);
+  }
+  return true;
 }
 
 export function resolveEffectiveAuthMode(ticket: JiraBug, prDetails: GithubPrDetails[]): AuthMode {
@@ -1221,6 +1207,7 @@ export async function validateTicket(options: {
   allowNonPriv?: boolean;
   allowAcm?: boolean;
   allow499?: boolean;
+  skipBundle?: boolean;
   allowS390x?: boolean;
   isolatedNamespace?: boolean;
   verbose?: boolean;
@@ -1240,6 +1227,7 @@ export async function validateTicket(options: {
     allowNonPriv = false,
     allowAcm = false,
     allow499 = false,
+    skipBundle = false,
     allowS390x = false,
     isolatedNamespace = false,
     verbose = false,
@@ -1283,6 +1271,7 @@ export async function validateTicket(options: {
       cnvVersion,
       clusterEnv: gate.clusterEnv,
       allow499,
+      skipBundle,
     });
     if (!dryBundle.ok) {
       return { key: ticketKey, status: 'SKIPPED', reason: dryBundle.summary, jiraWritten: false };
@@ -1353,6 +1342,7 @@ export async function validateTicket(options: {
       cnvVersion,
       clusterEnv: gate.clusterEnv,
       allow499,
+      skipBundle,
       onEvent: log,
     });
     if (!bundleCheck.ok) {
@@ -1441,7 +1431,7 @@ export async function validateTicket(options: {
       if (!getJiraAuth()) {
         throw new Error('--write-jira requires JIRA_EMAIL and JIRA_API_TOKEN');
       }
-      await writeJiraResult(ticketKey, result, {
+      jiraWritten = await writeJiraResult(ticketKey, result, {
         clusterEnv: gate.clusterEnv,
         videoPath,
         screenshotPath,
@@ -1450,7 +1440,6 @@ export async function validateTicket(options: {
         ticketStatus: gate.ticket.status,
         markVerified,
       });
-      jiraWritten = true;
     }
 
     return {
@@ -1508,6 +1497,7 @@ export async function validateFixVersion(options: {
   allowNonPriv?: boolean;
   allowAcm?: boolean;
   allow499?: boolean;
+  skipBundle?: boolean;
   allowS390x?: boolean;
   verbose?: boolean;
   onEvent?: (msg: string) => void;
@@ -1569,6 +1559,7 @@ export async function validateFixVersion(options: {
       allowNonPriv: options.allowNonPriv,
       allowAcm: options.allowAcm,
       allow499: options.allow499,
+      skipBundle: options.skipBundle,
       allowS390x: options.allowS390x,
       isolatedNamespace: effectiveConcurrency > 1,
       verbose: options.verbose,

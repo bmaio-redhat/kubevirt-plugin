@@ -35,6 +35,7 @@ const { values: flags, positionals } = parseArgs({
     'non-priv': { type: 'boolean' },
     acm: { type: 'boolean' },
     'allow-4.99': { type: 'boolean' },
+    'skip-bundle': { type: 'boolean' },
     s390x: { type: 'boolean' },
     limit: { type: 'string' },
     workers: { type: 'string', short: 'w' },
@@ -140,11 +141,12 @@ OPTIONS
       --non-priv           Include non-privileged / read-only scenarios (skipped by default)
       --acm                Only run tickets whose Jira summary or PR title mentions ACM / multi-cluster (others skipped; those skipped without this flag). PR body "multi cluster" separately skips on non-ACM clusters
       --allow-4.99         Keep testing when PR is only on v4.99 (dev-preview) — skipped without this flag
+      --skip-bundle        Skip CNV brew/Version Explorer membership gate (still requires PR merged on target release branch)
       --s390x              Include s390x / IBM Z scenarios (skipped by default)
       --limit <n>          Max tickets when querying Jira queue (default: all)
   -w, --workers <n>        Parallel ticket workers (matches Playwright WORKERS, default 4)
       --dry-run            Queue/plan + gates only (no browser / cluster changes)
-      --write-jira         Comment/attach + ai-verified label on PASS (off by default)
+      --write-jira         On PASS only: comment/attach + ai-verified label (off by default; non-PASS stays quiet)
       --mark-verified      With --write-jira: also transition PASS to Verified (off by default)
   -v, --verbose            Stream EnMaaS capstone steps after the operator loop starts
       --console-url        Override WEB_CONSOLE_URL
@@ -294,6 +296,7 @@ async function main(): Promise<void> {
       allowNonPriv: !!flags['non-priv'],
       allowAcm: !!flags.acm,
       allow499: !!flags['allow-4.99'],
+      skipBundle: !!flags['skip-bundle'],
       allowS390x: !!flags.s390x,
       verbose: !!flags.verbose,
       onEvent,

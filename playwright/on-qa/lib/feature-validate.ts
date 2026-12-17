@@ -137,7 +137,12 @@ async function writeFeatureJiraResult(
     closeSubtasks: boolean;
     onEvent?: (msg: string) => void;
   },
-): Promise<void> {
+): Promise<boolean> {
+  // Only comment/attach/close on PASS — avoid spamming QE tickets on incomplete runs.
+  if (result.verdict !== 'PASS') {
+    return false;
+  }
+
   const clusterSummary = formatSummaryClusterLabel(
     meta.clusterEnv,
     meta.cnvVersion,
@@ -177,6 +182,7 @@ async function writeFeatureJiraResult(
   if (meta.closeSubtasks && ctx.subtasks.length) {
     await closeOpenSubtasks(ctx.subtasks, meta.onEvent);
   }
+  return true;
 }
 
 export async function validateFeatureTicket(options: {
@@ -331,7 +337,7 @@ export async function validateFeatureTicket(options: {
   let jiraWritten = false;
   if (writeJira) {
     try {
-      await writeFeatureJiraResult(ctx, result, {
+      jiraWritten = await writeFeatureJiraResult(ctx, result, {
         clusterEnv,
         videoPath,
         screenshotPath,
@@ -340,7 +346,6 @@ export async function validateFeatureTicket(options: {
         closeSubtasks: true,
         onEvent: log,
       });
-      jiraWritten = true;
     } catch (err) {
       log(`Jira write failed: ${(err as Error).message}`);
     }

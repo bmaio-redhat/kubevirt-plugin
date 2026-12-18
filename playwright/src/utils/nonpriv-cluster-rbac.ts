@@ -34,10 +34,13 @@ export async function grantNonPrivClusterRbac(options: {
   cnvNamespace: string;
   testNamespace: string;
   username?: string;
+  /** When true, only view roles (no namespace admin/edit) — for read-only ON_QA users. */
+  viewOnly?: boolean;
 }): Promise<void> {
   const kubeconfig = options.kubeconfigPath;
   const username = options.username ?? EnvVariables.testUsername;
   const { cnvNamespace, testNamespace } = options;
+  const viewOnly = Boolean(options.viewOnly);
 
   await ensureKubevirtUiFeaturesReaderRbac({
     cnvNamespace,
@@ -61,6 +64,21 @@ export async function grantNonPrivClusterRbac(options: {
   // openshift-cnv view (HCO / KubeVirt CR for feature gates in UI).
   tryOc(`oc adm policy add-role-to-user view ${username} -n ${cnvNamespace}`, kubeconfig);
 
+  // Namespace-scoped Prometheus / Thanos access for console metrics & alerts.
+  // Bind cluster-monitoring-view in the fixture project (not cluster-wide).
+  tryOc(
+    `oc adm policy add-cluster-role-to-user cluster-monitoring-view ${username} -n ${testNamespace}`,
+    kubeconfig,
+  );
+
+  if (viewOnly) {
+    tryOc(`oc adm policy add-role-to-user view ${username} -n ${testNamespace}`, kubeconfig);
+    logger.success(
+      `✓ Read-only RBAC granted for "${username}" (view + prometheus + CDI/KubeVirt/IT + ${cnvNamespace}/${testNamespace})`,
+    );
+    return;
+  }
+
   // Shared test namespace: admin + kubevirt edit (admin usually implies edit).
   tryOc(`oc adm policy add-role-to-user admin ${username} -n ${testNamespace}`, kubeconfig);
   tryOc(
@@ -70,7 +88,7 @@ export async function grantNonPrivClusterRbac(options: {
   ensureDiskUploaderNamespaceRbac(testNamespace, kubeconfig);
 
   logger.success(
-    `✓ Non-priv cluster RBAC granted for "${username}" (view + CDI/KubeVirt/IT + ${cnvNamespace}/${testNamespace})`,
+    `✓ Non-priv cluster RBAC granted for "${username}" (view + prometheus + CDI/KubeVirt/IT + ${cnvNamespace}/${testNamespace})`,
   );
 }
 

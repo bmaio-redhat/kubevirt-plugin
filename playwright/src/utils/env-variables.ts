@@ -380,8 +380,16 @@ export class EnvVariables {
    * When true, no `oc login`, cluster kubeconfig API, or `oc` fallbacks in the API client.
    * Privileged lanes use console login + `/api/kubernetes` only. Non-priv keeps `oc` for IDP/RBAC.
    * `IS_LOCAL=1` always skips oc (even if `WEB_CONSOLE_URL` points at a remote cluster).
+   * ON_QA bug-fix validation (`ON_QA_VALIDATE=1`) always allows oc — remote cluster setup.
    */
   static get skipOcInvocations(): boolean {
+    if (
+      process.env.ON_QA_VALIDATE === '1' ||
+      process.env.ON_QA_VALIDATE?.toLowerCase() === 'true' ||
+      process.env.ON_QA_ALLOW_OC === '1'
+    ) {
+      return false;
+    }
     if (EnvVariables.isLocalMode) {
       return true;
     }

@@ -1,0 +1,91 @@
+# ON_QA Jenkins/agent image — same /app/node_modules layout as E2E Playwright image
+# (Jenkins does: cp -r /app/node_modules .). No Allure/Java.
+#
+# Build (repo root):
+#   podman build -f playwright/on-qa/Containerfile -t kubevirt-on-qa .
+# Push:
+#   npm run on-qa:docker:push
+
+ARG PLAYWRIGHT_VERSION=1.59.1
+FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
+
+ARG OC_VERSION=4.20
+ARG OC_URL=""
+
+USER root
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git \
+        jq \
+        ripgrep \
+        ca-certificates \
+        curl \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+# OpenShift client — optional OC_URL; else mirror.openshift.com.
+RUN set -e; \
+    if [ -n "${OC_URL}" ]; then \
+      curl -sL "${OC_URL}" -o /tmp/oc-archive \
+      && tar -xf /tmp/oc-archive -C /usr/local/bin oc \
+      && rm -f /tmp/oc-archive; \
+    else \
+      curl -sL "https://mirror.openshift.com/pub/openshift-v4/clients/ocp/stable-${OC_VERSION}/openshift-client-linux.tar.gz" \
+        | tar -xzf - -C /usr/local/bin oc kubectl; \
+    fi \
+    && chmod +x /usr/local/bin/oc \
+    && [ -f /usr/local/bin/kubectl ] || ln -sf oc /usr/local/bin/kubectl
+
+# Bound-browser CLI used by playwright/on-qa.
+# Global CLI ships its own playwright-core revision — base-image browsers alone are not enough.
+# Install chrome-for-testing into PLAYWRIGHT_BROWSERS_PATH (/ms-playwright on this image).
+RUN npm install -g @playwright/cli \
+    && playwright-cli --version \
+    && playwright-cli install-browser chrome-for-testing \
+    && chrome="$(ls -d /ms-playwright/chromium-*/chrome-linux64/chrome 2>/dev/null | head -1)" \
+    && test -n "${chrome}" && test -x "${chrome}" \
+    && echo "chrome-for-testing OK: ${chrome}" \
+    && oc version --client \
+    && rg --version \
+    && git --version
+
+# Jenkins copies /app/node_modules into the cloned checkout.
+WORKDIR /app
+COPY package.json package-lock.json ./
+
+# Drop lint/format/hooks only — keep @playwright/cli for ON_QA (E2E strips it).
+RUN jq 'del( \
+      .devDependencies["eslint"], \
+      .devDependencies["@typescript-eslint/eslint-plugin"], \
+      .devDependencies["@typescript-eslint/parser"], \
+      .devDependencies["eslint-config-prettier"], \
+      .devDependencies["eslint-import-resolver-typescript"], \
+      .devDependencies["eslint-plugin-import"], \
+      .devDependencies["eslint-plugin-prettier"], \
+      .devDependencies["eslint-plugin-react"], \
+      .devDependencies["eslint-plugin-react-hooks"], \
+      .devDependencies["eslint-plugin-simple-import-sort"], \
+      .devDependencies["eslint-plugin-i18next"], \
+      .devDependencies["prettier"], \
+      .devDependencies["husky"], \
+      .devDependencies["lint-staged"], \
+      .devDependencies["@cursor/sdk"] \
+    )' package.json > package.ci.json \
+    && mv package.ci.json package.json \
+    && NPM_CONFIG_CACHE=/tmp/npm-cache npm ci --ignore-scripts --no-audit \
+    && rm -rf /tmp/npm-cache
+
+COPY playwright/on-qa/docker-entrypoint.sh /usr/local/bin/on-qa-entrypoint.sh
+RUN chmod +x /usr/local/bin/on-qa-entrypoint.sh
+
+ENV ON_QA_VALIDATE=1 \
+    HOME=/home/pwuser \
+    TMPDIR=/tmp \
+    NPM_CONFIG_UPDATE_NOTIFIER=false
+
+WORKDIR /workspace
+USER pwuser
+
+ENTRYPOINT ["/usr/local/bin/on-qa-entrypoint.sh"]
+CMD ["--help"]

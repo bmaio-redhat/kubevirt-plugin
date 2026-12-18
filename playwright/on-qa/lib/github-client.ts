@@ -1,5 +1,18 @@
 const GITHUB_API = 'https://api.github.com';
 
+const GH_RETRY_ATTEMPTS = Math.max(
+  1,
+  Number.parseInt(process.env.GITHUB_RETRY_ATTEMPTS || '5', 10) || 5,
+);
+const GH_RETRY_BASE_MS = Math.max(
+  100,
+  Number.parseInt(process.env.GITHUB_RETRY_BASE_MS || '800', 10) || 800,
+);
+const GH_FETCH_TIMEOUT_MS = Math.max(
+  5_000,
+  Number.parseInt(process.env.GITHUB_FETCH_TIMEOUT_MS || '20000', 10) || 20_000,
+);
+
 function getHeaders(): HeadersInit {
   const headers: HeadersInit = {
     Accept: 'application/vnd.github+json',
@@ -13,6 +26,67 @@ function getHeaders(): HeadersInit {
 
 function getRepo(): string {
   return process.env.GITHUB_REPO || 'kubevirt-ui/kubevirt-plugin';
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function errorChainText(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let i = 0; i < 5 && cur; i++) {
+    if (cur instanceof Error) {
+      parts.push(cur.message || cur.name);
+      cur = (cur as Error & { cause?: unknown }).cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  return parts.filter(Boolean).join(' | ');
+}
+
+function isRetryableGithubFailure(err: unknown, status?: number): boolean {
+  if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+  return /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|network|UND_ERR|timed?\s*out|AbortError|aborted/i.test(
+    errorChainText(err),
+  );
+}
+
+async function withGithubRetry<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= GH_RETRY_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const statusMatch = /\((\d{3})\)/.exec(errorChainText(err));
+      const status = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
+      if (!isRetryableGithubFailure(err, status) || attempt >= GH_RETRY_ATTEMPTS) {
+        throw err;
+      }
+      const delay = GH_RETRY_BASE_MS * 2 ** (attempt - 1) + Math.floor(Math.random() * 300);
+      const brief = errorChainText(err).replace(/\s+/g, ' ').slice(0, 180);
+      console.warn(
+        `[on-qa] GitHub ${label} attempt ${attempt}/${GH_RETRY_ATTEMPTS} failed — retry in ${delay}ms: ${brief}`,
+      );
+      await sleepMs(delay);
+    }
+  }
+  throw lastErr;
+}
+
+async function githubFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  try {
+    return await fetch(url, {
+      ...init,
+      headers: { ...getHeaders(), ...init.headers },
+      signal: init.signal || AbortSignal.timeout(GH_FETCH_TIMEOUT_MS),
+    });
+  } catch (err) {
+    throw new Error(`GitHub fetch failed (${url}): ${errorChainText(err)}`, { cause: err });
+  }
 }
 
 export interface GithubPrSummary {
@@ -61,21 +135,23 @@ export async function findMergedPrForTicket(ticketKey: string): Promise<GithubPr
     q,
   )}&sort=updated&order=desc&per_page=10`;
 
-  const res = await fetch(url, { headers: getHeaders() });
-  if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`GitHub search failed (${res.status}): ${text}`);
-  }
+  return withGithubRetry(`search ${ticketKey}`, async () => {
+    const res = await githubFetch(url);
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`GitHub search failed (${res.status}): ${text}`);
+    }
 
-  const data = await res.json();
-  return (data.items || []).map((item: Record<string, unknown>) => ({
-    number: item.number as number,
-    title: item.title as string,
-    state: 'merged',
-    author: (item.user as { login: string })?.login || '',
-    mergedAt: ((item.pull_request as Record<string, unknown>)?.merged_at as string) || null,
-    url: item.html_url as string,
-  }));
+    const data = await res.json();
+    return (data.items || []).map((item: Record<string, unknown>) => ({
+      number: item.number as number,
+      title: item.title as string,
+      state: 'merged',
+      author: (item.user as { login: string })?.login || '',
+      mergedAt: ((item.pull_request as Record<string, unknown>)?.merged_at as string) || null,
+      url: item.html_url as string,
+    }));
+  });
 }
 
 export interface GithubPrFileChange {
@@ -158,50 +234,51 @@ export function skipReasonIfNoPluginSrcChanges(
 /** Full PR body + changed paths + patches for functionality-driven validation. */
 export async function getPrDetails(prNumber: number): Promise<GithubPrDetails> {
   const repo = getRepo();
-  const headers = getHeaders();
 
-  const [prRes, filesRes] = await Promise.all([
-    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}`, { headers }),
-    fetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100`, { headers }),
-  ]);
+  return withGithubRetry(`PR ${prNumber}`, async () => {
+    const [prRes, filesRes] = await Promise.all([
+      githubFetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}`),
+      githubFetch(`${GITHUB_API}/repos/${repo}/pulls/${prNumber}/files?per_page=100`),
+    ]);
 
-  if (!prRes.ok) {
-    const text = await prRes.text().catch(() => '');
-    throw new Error(`GitHub PR ${prNumber} failed (${prRes.status}): ${text}`);
-  }
+    if (!prRes.ok) {
+      const text = await prRes.text().catch(() => '');
+      throw new Error(`GitHub PR ${prNumber} failed (${prRes.status}): ${text}`);
+    }
 
-  const pr = await prRes.json();
-  const rawFiles = filesRes.ok
-    ? ((await filesRes.json()) as Array<{
-        filename: string;
-        status?: string;
-        additions?: number;
-        deletions?: number;
-        patch?: string;
-      }>)
-    : [];
-  const fileChanges: GithubPrFileChange[] = rawFiles.map((f) => ({
-    filename: f.filename,
-    status: f.status,
-    additions: f.additions,
-    deletions: f.deletions,
-    patch: f.patch,
-  }));
-  const files = fileChanges.map((f) => f.filename);
+    const pr = await prRes.json();
+    const rawFiles = filesRes.ok
+      ? ((await filesRes.json()) as Array<{
+          filename: string;
+          status?: string;
+          additions?: number;
+          deletions?: number;
+          patch?: string;
+        }>)
+      : [];
+    const fileChanges: GithubPrFileChange[] = rawFiles.map((f) => ({
+      filename: f.filename,
+      status: f.status,
+      additions: f.additions,
+      deletions: f.deletions,
+      patch: f.patch,
+    }));
+    const files = fileChanges.map((f) => f.filename);
 
-  return {
-    number: pr.number as number,
-    title: (pr.title as string) || '',
-    state: pr.merged_at ? 'merged' : (pr.state as string),
-    author: (pr.user as { login: string })?.login || '',
-    mergedAt: (pr.merged_at as string) || null,
-    url: pr.html_url as string,
-    body: ((pr.body as string) || '').trim(),
-    files,
-    fileChanges,
-    baseBranch: (pr.base as { ref?: string } | undefined)?.ref || null,
-    mergeCommitSha: (pr.merge_commit_sha as string | undefined) || null,
-  };
+    return {
+      number: pr.number as number,
+      title: (pr.title as string) || '',
+      state: pr.merged_at ? 'merged' : (pr.state as string),
+      author: (pr.user as { login: string })?.login || '',
+      mergedAt: (pr.merged_at as string) || null,
+      url: pr.html_url as string,
+      body: ((pr.body as string) || '').trim(),
+      files,
+      fileChanges,
+      baseBranch: (pr.base as { ref?: string } | undefined)?.ref || null,
+      mergeCommitSha: (pr.merge_commit_sha as string | undefined) || null,
+    };
+  });
 }
 
 /** Return the current HEAD commit SHA of `branch` on GitHub, or null if the branch does not exist (404). */

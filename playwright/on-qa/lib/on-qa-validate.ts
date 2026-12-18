@@ -1264,7 +1264,19 @@ export async function validateTicket(options: {
   } = options;
   const log = onEvent || (() => undefined);
 
-  const gate = await gateTicket(ticketKey, fixVersion, config, clusterEnv, statuses);
+  let gate: Awaited<ReturnType<typeof gateTicket>>;
+  try {
+    gate = await gateTicket(ticketKey, fixVersion, config, clusterEnv, statuses);
+  } catch (err) {
+    const msg = (err as Error)?.message || String(err);
+    log(`Gate failed: ${msg}`);
+    return {
+      key: ticketKey,
+      status: 'ERROR',
+      reason: `Jira/GitHub gate failed: ${msg}`,
+      jiraWritten: false,
+    };
+  }
   if (gate.ok === false) {
     return { key: ticketKey, status: 'SKIPPED', reason: gate.reason, jiraWritten: false };
   }

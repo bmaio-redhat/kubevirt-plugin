@@ -72,23 +72,42 @@ function baseUrl(): string {
 
 const JIRA_RETRY_ATTEMPTS = Math.max(
   1,
-  Number.parseInt(process.env.JIRA_RETRY_ATTEMPTS || '4', 10) || 4,
+  Number.parseInt(process.env.JIRA_RETRY_ATTEMPTS || '6', 10) || 6,
 );
 const JIRA_RETRY_BASE_MS = Math.max(
   100,
-  Number.parseInt(process.env.JIRA_RETRY_BASE_MS || '500', 10) || 500,
+  Number.parseInt(process.env.JIRA_RETRY_BASE_MS || '1000', 10) || 1000,
+);
+const JIRA_FETCH_TIMEOUT_MS = Math.max(
+  5_000,
+  Number.parseInt(process.env.JIRA_FETCH_TIMEOUT_MS || '25000', 10) || 25_000,
 );
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Flatten Error + cause chain (undici often nests the real reason). */
+function errorChainText(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let i = 0; i < 5 && cur; i++) {
+    if (cur instanceof Error) {
+      parts.push(cur.message || cur.name);
+      cur = (cur as Error & { cause?: unknown }).cause;
+    } else {
+      parts.push(String(cur));
+      break;
+    }
+  }
+  return parts.filter(Boolean).join(' | ');
+}
+
 /** Network blips + rate-limit / gateway errors — not 4xx client mistakes. */
 function isRetryableJiraFailure(err: unknown, status?: number): boolean {
   if (status === 429 || status === 502 || status === 503 || status === 504) return true;
-  const msg = err instanceof Error ? err.message : String(err || '');
-  return /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|network|UND_ERR|timed?\s*out/i.test(
-    msg,
+  return /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|network|UND_ERR|timed?\s*out|AbortError|aborted/i.test(
+    errorChainText(err),
   );
 }
 
@@ -99,14 +118,14 @@ async function withJiraRetry<T>(label: string, fn: () => Promise<T>): Promise<T>
       return await fn();
     } catch (err) {
       lastErr = err;
-      const statusMatch = /\((\d{3})\)/.exec(err instanceof Error ? err.message : '');
+      const statusMatch = /\((\d{3})\)/.exec(errorChainText(err));
       const status = statusMatch ? Number.parseInt(statusMatch[1], 10) : undefined;
       if (!isRetryableJiraFailure(err, status) || attempt >= JIRA_RETRY_ATTEMPTS) {
         throw err;
       }
       const delay =
-        JIRA_RETRY_BASE_MS * 2 ** (attempt - 1) + Math.floor(Math.random() * 250);
-      const brief = (err instanceof Error ? err.message : String(err)).replace(/\s+/g, ' ').slice(0, 140);
+        JIRA_RETRY_BASE_MS * 2 ** (attempt - 1) + Math.floor(Math.random() * 400);
+      const brief = errorChainText(err).replace(/\s+/g, ' ').slice(0, 180);
       console.warn(
         `[on-qa] Jira ${label} attempt ${attempt}/${JIRA_RETRY_ATTEMPTS} failed — retry in ${delay}ms: ${brief}`,
       );
@@ -119,22 +138,27 @@ async function withJiraRetry<T>(label: string, fn: () => Promise<T>): Promise<T>
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return withJiraRetry(`${init.method || 'GET'} ${path}`, async () => {
     let res: Response;
+    const method = init.method || 'GET';
     try {
+      const userSignal = init.signal;
+      const timeout = AbortSignal.timeout(JIRA_FETCH_TIMEOUT_MS);
+      const signal =
+        userSignal && typeof AbortSignal.any === 'function'
+          ? AbortSignal.any([userSignal, timeout])
+          : timeout;
       res = await fetch(`${baseUrl()}/rest/api/3${path}`, {
         ...init,
+        signal,
         headers: { ...authHeaders(!(init.body instanceof FormData)), ...init.headers },
       });
     } catch (err) {
-      const cause = err instanceof Error && 'cause' in err ? (err as Error & { cause?: unknown }).cause : undefined;
-      const detail = cause instanceof Error ? cause.message : '';
-      throw new Error(
-        `Jira API ${init.method || 'GET'} ${path} fetch failed${detail ? `: ${detail}` : ''}`,
-        { cause: err },
-      );
+      throw new Error(`Jira API ${method} ${path} fetch failed: ${errorChainText(err)}`, {
+        cause: err,
+      });
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');
-      throw new Error(`Jira API ${init.method || 'GET'} ${path} failed (${res.status}): ${text}`);
+      throw new Error(`Jira API ${method} ${path} failed (${res.status}): ${text}`);
     }
     if (res.status === 204) return undefined as T;
     return res.json() as Promise<T>;
@@ -1020,16 +1044,13 @@ export async function addAttachment(issueKey: string, filePath: string): Promise
             'X-Atlassian-Token': 'no-check',
           },
           body: form,
+          signal: AbortSignal.timeout(JIRA_FETCH_TIMEOUT_MS),
         },
       );
     } catch (err) {
-      const cause =
-        err instanceof Error && 'cause' in err ? (err as Error & { cause?: unknown }).cause : undefined;
-      const detail = cause instanceof Error ? cause.message : '';
-      throw new Error(
-        `Jira attachment upload fetch failed${detail ? `: ${detail}` : ''}`,
-        { cause: err },
-      );
+      throw new Error(`Jira attachment upload fetch failed: ${errorChainText(err)}`, {
+        cause: err,
+      });
     }
     if (!res.ok) {
       const text = await res.text().catch(() => '');

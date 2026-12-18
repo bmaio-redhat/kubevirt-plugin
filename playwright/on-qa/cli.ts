@@ -334,6 +334,8 @@ async function main(): Promise<void> {
     }
   }
 
+  // Transient Jira/GitHub fetch failures are SKIPPED so the rest of the queue can finish.
+  // Only real FAIL (or unexpected ERROR) fail the process.
   const failed = outcomes.some((o) => o.status === 'FAIL' || o.status === 'ERROR');
   process.exit(failed ? 1 : 0);
 }

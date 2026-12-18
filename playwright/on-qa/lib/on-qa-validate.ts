@@ -127,6 +127,34 @@ export type TicketOutcome = {
   artifactsDir?: string;
 };
 
+/** Transient Jira/GitHub/network blips — skip ticket, keep validating the rest. */
+export function isTransientNetworkFailure(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || '');
+  return /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|socket hang up|UND_ERR|timed?\s*out|AbortError|aborted|Jira\/GitHub gate failed|GitHub (?:fetch|search) failed|Jira API .* fetch failed|Jira attachment upload fetch failed/i.test(
+    msg,
+  );
+}
+
+function outcomeForCaughtError(ticketKey: string, err: unknown, artifactsDir?: string): TicketOutcome {
+  const msg = (err as Error)?.message || String(err);
+  if (isTransientNetworkFailure(err) || isTransientNetworkFailure(msg)) {
+    return {
+      key: ticketKey,
+      status: 'SKIPPED',
+      reason: `Transient network failure (continuing other tickets): ${msg}`,
+      jiraWritten: false,
+      artifactsDir,
+    };
+  }
+  return {
+    key: ticketKey,
+    status: 'ERROR',
+    reason: msg,
+    jiraWritten: false,
+    artifactsDir,
+  };
+}
+
 const MAX_PR_BODY = 1500;
 const MAX_FILES = 20;
 const MAX_PATCH_PER_FILE = 900;
@@ -1269,19 +1297,15 @@ export async function validateTicket(options: {
     gate = await gateTicket(ticketKey, fixVersion, config, clusterEnv, statuses);
   } catch (err) {
     const msg = (err as Error)?.message || String(err);
-    log(`Gate failed: ${msg}`);
-    return {
-      key: ticketKey,
-      status: 'ERROR',
-      reason: `Jira/GitHub gate failed: ${msg}`,
-      jiraWritten: false,
-    };
+    log(`Gate failed (continuing other tickets): ${msg}`);
+    return outcomeForCaughtError(ticketKey, new Error(`Jira/GitHub gate failed: ${msg}`));
   }
   if (gate.ok === false) {
     return { key: ticketKey, status: 'SKIPPED', reason: gate.reason, jiraWritten: false };
   }
 
   if (dryRun) {
+    try {
     const prDetails = await Promise.all(gate.prs.map((p) => getPrDetails(p.number)));
     const scenarioSkip = checkScenarioOptInSkip(gate.ticket, prDetails, {
       allowNonPriv,
@@ -1340,6 +1364,9 @@ export async function validateTicket(options: {
         .join(', ')}${cloneNote}`,
       jiraWritten: false,
     };
+    } catch (err) {
+      return outcomeForCaughtError(ticketKey, err);
+    }
   }
 
   const dir = artifactDir(ticketKey);
@@ -1510,13 +1537,8 @@ export async function validateTicket(options: {
       artifactsDir: dir,
     };
   } catch (err) {
-    return {
-      key: ticketKey,
-      status: 'ERROR',
-      reason: (err as Error).message,
-      jiraWritten: false,
-      artifactsDir: dir,
-    };
+    log(`Ticket error (continuing other tickets): ${(err as Error)?.message || err}`);
+    return outcomeForCaughtError(ticketKey, err, dir);
   }
 }
 
@@ -1606,27 +1628,34 @@ export async function validateFixVersion(options: {
         ? (msg: string) => options.onEvent?.(`[${t.key}] ${msg}`)
         : options.onEvent;
     ticketLog?.(`=== ${t.key} ===`);
-    return validateTicket({
-      ticketKey: t.key,
-      fixVersion: fv,
-      cnvVersion: options.cnvVersion,
-      config: options.config,
-      clusterEnv: sharedClusterEnv,
-      statuses: options.statuses,
-      dryRun: options.dryRun,
-      writeJira: options.writeJira,
-      markVerified: options.markVerified,
-      skipCritic: options.skipCritic,
-      allowNonPriv: options.allowNonPriv,
-      allowAcm: options.allowAcm,
-      allowNonAcmMulticluster: options.allowNonAcmMulticluster,
-      allow499: options.allow499,
-      skipBundle: options.skipBundle,
-      allowS390x: options.allowS390x,
-      isolatedNamespace: effectiveConcurrency > 1,
-      verbose: options.verbose,
-      onEvent: ticketLog,
-    });
+    try {
+      return await validateTicket({
+        ticketKey: t.key,
+        fixVersion: fv,
+        cnvVersion: options.cnvVersion,
+        config: options.config,
+        clusterEnv: sharedClusterEnv,
+        statuses: options.statuses,
+        dryRun: options.dryRun,
+        writeJira: options.writeJira,
+        markVerified: options.markVerified,
+        skipCritic: options.skipCritic,
+        allowNonPriv: options.allowNonPriv,
+        allowAcm: options.allowAcm,
+        allowNonAcmMulticluster: options.allowNonAcmMulticluster,
+        allow499: options.allow499,
+        skipBundle: options.skipBundle,
+        allowS390x: options.allowS390x,
+        isolatedNamespace: effectiveConcurrency > 1,
+        verbose: options.verbose,
+        onEvent: ticketLog,
+      });
+    } catch (err) {
+      ticketLog?.(
+        `Unhandled ticket failure (continuing): ${(err as Error)?.message || err}`,
+      );
+      return outcomeForCaughtError(t.key, err);
+    }
   });
 }
 

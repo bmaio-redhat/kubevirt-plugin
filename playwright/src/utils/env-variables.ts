@@ -124,6 +124,13 @@ export class EnvVariables {
    * `IS_LOCAL=1` always skips oc (even if `WEB_CONSOLE_URL` points at a remote cluster).
    */
   static get skipOcInvocations(): boolean {
+    if (
+      process.env.ON_QA_VALIDATE === '1' ||
+      process.env.ON_QA_VALIDATE?.toLowerCase() === 'true' ||
+      process.env.ON_QA_ALLOW_OC === '1'
+    ) {
+      return false;
+    }
     if (EnvVariables.isLocalMode) {
       return true;
     }
@@ -140,6 +147,11 @@ export class EnvVariables {
 
   static get testNamespace(): string {
     return process.env.TEST_NAMESPACE || '';
+  }
+
+  /** Shared non-priv fixture project (ON_QA + Playwright NON_PRIV lanes). */
+  static get testNonprivNamespace(): string {
+    return process.env.TEST_NONPRIV_NS || 'pw-test-nonpriv-ns';
   }
 
   static get testUserPassword(): string {

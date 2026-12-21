@@ -23,11 +23,8 @@ import {
 import { ensureConsoleCliDownloadReaderRbac } from '@/utils/console-cli-download-rbac';
 import { ensureKubevirtUserSettingsReaderRbac } from '@/utils/kubevirt-user-settings';
 import { logger } from '@/utils/logger';
-import {
-  ensureNonPrivUserExists,
-  NONPRIV_IDP_NAME,
-  waitForOAuthRollout,
-} from '@/utils/nonpriv-user-setup';
+import { grantNonPrivClusterRbac } from '@/utils/nonpriv-cluster-rbac';
+import { ensureNonPrivUserExists, waitForOAuthRollout } from '@/utils/nonpriv-user-setup';
 import { storageStateExists } from '@/utils/storage-state';
 import { MINUTE, TestTimeouts } from '@/utils/test-config';
 import { getTestResultsDir } from '@/utils/test-results-dir';
@@ -215,7 +212,8 @@ export function getSetupRules(): SetupRule[] {
         logger.info(
           `Ensuring non-priv user "${username}" on htpasswd IDP "${NONPRIV_IDP_NAME}"...`,
         );
-        const changed = ensureNonPrivUserExists(username, password, kubeconfig);
+        const { changed, idpName } = ensureNonPrivUserExists(username, password, kubeconfig);
+        process.env.TEST_IDP = idpName;
         if (changed) {
           await waitForOAuthRollout(kubeconfig, 3 * MINUTE, true);
           await sleep(10_000);
@@ -224,7 +222,39 @@ export function getSetupRules(): SetupRule[] {
           await waitForOAuthRollout(kubeconfig, 90_000, false);
           await sleep(5_000);
         }
-        logger.success(`Non-priv user "${username}" is available via IDP "${NONPRIV_IDP_NAME}"`);
+        logger.success(`Non-priv user "${username}" is available via IDP "${idpName}"`);
+      },
+    },
+
+    {
+      guard: (ctx) =>
+        EnvVariables.isNonPrivUser &&
+        !EnvVariables.skipOcInvocations &&
+        Boolean(ctx.effectiveKubeConfigPath),
+      id: 'ensure-nonpriv-cluster-rbac',
+      name: 'Grant baseline non-priv RBAC to the HTPasswd test user',
+      onError: 'throw',
+      phase: SetupPhase.CLUSTER,
+      run: async (ctx) => {
+        const kubeconfig = ctx.effectiveKubeConfigPath;
+        if (!kubeconfig) {
+          throw new Error('Kubeconfig path missing before non-priv cluster RBAC setup');
+        }
+        pinKubeconfigToProcess(kubeconfig);
+        const username = EnvVariables.testUsername;
+        const testNamespace =
+          EnvVariables.testNonprivNamespace || EnvVariables.testNamespace || 'pw-test-nonpriv-ns';
+        await grantNonPrivClusterRbac({
+          kubeconfigPath: kubeconfig,
+          cnvNamespace: ctx.cnvNamespace || EnvVariables.cnvNamespace,
+          testNamespace,
+          username,
+        });
+        logger.success(
+          `Baseline non-priv RBAC applied for "${username}" (IDP ${
+            process.env.TEST_IDP || 'test'
+          })`,
+        );
       },
     },
     {

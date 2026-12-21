@@ -24,3 +24,9 @@ scripts/console-client-secret
 *.json-*
 *.env
 .env.local
+playwright/on-qa/.sessions/
+playwright/on-qa/.playwright/
+.on-qa-home/
+playwright/on-qa/fixtures/*.img
+playwright/on-qa/fixtures/*.iso
+playwright/on-qa/fixtures/*.qcow2

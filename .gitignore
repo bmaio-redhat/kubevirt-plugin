@@ -11,10 +11,14 @@ dist
 # Playwright - ignore all test results (artifacts, traces, reports)
 playwright/test-results/
 allure-results/
-junit-results/
 playwright/.auth/
+playwright/on-qa/.sessions/
+playwright/on-qa/.playwright/
+.on-qa-home/
+playwright/on-qa/fixtures/*.img
+playwright/on-qa/fixtures/*.iso
+playwright/on-qa/fixtures/*.qcow2
 .playwright-mcp
-.playwright-cli/
 .kubeconfigs/
 .storage-states/
 .test-configs/
@@ -34,6 +38,5 @@ ci-scripts/generated/
 # Personal Cursor rules (not shared with team)
 .cursor/rules/personal-*.mdc
 test-results/
-
-# Local Claude / agent tooling (not shared)
-.claude/
+.playwright-cli
+junit-results

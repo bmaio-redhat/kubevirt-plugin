@@ -24,7 +24,6 @@ import { logger } from '@/utils/logger';
 import { grantNonPrivClusterRbac } from '@/utils/nonpriv-cluster-rbac';
 import {
   ensureNonPrivUserExists,
-  NONPRIV_IDP_NAME,
   waitForOAuthRollout,
 } from '@/utils/nonpriv-user-setup';
 import { type SharedTestConfig, MINUTE, SECOND, TestConfigManager } from '@/utils/test-config';
@@ -102,7 +101,7 @@ export function getSetupRules(): SetupRule[] {
     // CNV-98979: non-priv keeps oc for IDP/RBAC as kubeadmin *before* UI login as test user.
     {
       id: 'nonpriv-oc-prep',
-      name: 'Kubeadmin oc: ensure test-users htpasswd IDP, test namespace, and admin RBAC',
+      name: 'Kubeadmin oc: ensure HTPasswd test IDP (reuse if present), test namespace, and admin RBAC',
       phase: SetupPhase.BROWSER,
       guard: () =>
         EnvVariables.isNonPrivUser &&
@@ -122,13 +121,13 @@ export function getSetupRules(): SetupRule[] {
         fs.mkdirSync(path.dirname(kubePath), { recursive: true });
         const username = EnvVariables.testUsername;
         const password = EnvVariables.testUserPassword;
-        logger.info(
-          `Ensuring non-priv user "${username}" on htpasswd IDP "${NONPRIV_IDP_NAME}" (ns="${ctx.testNamespace}")...`,
-        );
+        logger.info(`Ensuring non-priv user "${username}" on an HTPasswd test IDP (ns="${ctx.testNamespace}")...`);
         ensureKubeconfigAuthenticated(kubePath);
         pinKubeconfigToProcess(kubePath);
 
-        const changed = ensureNonPrivUserExists(username, password, kubePath);
+        const { changed, idpName } = ensureNonPrivUserExists(username, password, kubePath);
+
+        process.env.TEST_IDP = idpName;
         if (changed) {
           await waitForOAuthRollout(kubePath);
           // Match CNV-98979: brief settle after IDP/htpasswd changes.
@@ -138,7 +137,7 @@ export function getSetupRules(): SetupRule[] {
           await waitForOAuthRollout(kubePath, 90_000);
           await new Promise((resolve) => setTimeout(resolve, 5_000));
         }
-        logger.success(`Non-priv user "${username}" is available via IDP "${NONPRIV_IDP_NAME}"`);
+        logger.success(`Non-priv user "${username}" is available via IDP "${idpName}"`);
 
         try {
           runOcCommand(`oc get project ${ctx.testNamespace}`, kubePath, 30 * SECOND);

@@ -123,6 +123,7 @@
     "ts-checker-rspack-plugin": "^1.6.1",
     "ts-jest": "^29.3.4",
     "ts-node": "^10.9.2",
+    "tsconfig-paths": "^4.2.0",
     "typescript": "5.9.3",
     "typescript-eslint": "^8.64.0"
   },
@@ -187,7 +188,10 @@
     "test-playwright": "playwright test --config=playwright.config.ts",
     "test-playwright-headless": "HEADLESS=true playwright test --config=playwright.config.ts",
     "test-playwright-ui": "playwright test --config=playwright.config.ts --ui",
-    "ts-node": "ts-node -O '{\"module\":\"commonjs\"}'"
+    "ts-node": "ts-node -O '{\"module\":\"commonjs\"}'",
+    "on-qa-validate": "TS_NODE_PROJECT=playwright/tsconfig.json node -r tsconfig-paths/register -r ts-node/register/transpile-only playwright/on-qa/cli.ts",
+    "on-qa:docker:build": "podman build -f playwright/on-qa/Containerfile -t kubevirt-on-qa .",
+    "on-qa:docker:push": "bash playwright/on-qa/docker-push.sh"
   },
   "version": "0.0.0"
 }

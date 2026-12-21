@@ -12,6 +12,8 @@ dist
 playwright/test-results/
 allure-results/
 playwright/.auth/
+playwright/on-qa/.sessions/
+playwright/on-qa/.playwright/
 .playwright-mcp
 .playwright-cli/
 .kubeconfigs/

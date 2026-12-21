@@ -22,11 +22,8 @@ import {
 import { ensureConsoleCliDownloadReaderRbac } from '@/utils/console-cli-download-rbac';
 import { ensureKubevirtUserSettingsReaderRbac } from '@/utils/kubevirt-user-settings';
 import { logger } from '@/utils/logger';
-import {
-  ensureNonPrivUserExists,
-  NONPRIV_IDP_NAME,
-  waitForOAuthRollout,
-} from '@/utils/nonpriv-user-setup';
+import { grantNonPrivClusterRbac } from '@/utils/nonpriv-cluster-rbac';
+import { ensureNonPrivUserExists, waitForOAuthRollout } from '@/utils/nonpriv-user-setup';
 import { storageStateExists } from '@/utils/storage-state';
 import { getTestResultsDir } from '@/utils/test-results-dir';
 import { type Browser, type BrowserContext, chromium, type Page } from '@playwright/test';
@@ -200,7 +197,7 @@ export function getSetupRules(): SetupRule[] {
         Boolean(ctx.effectiveKubeConfigPath) &&
         process.env.SKIP_NONPRIV_IDP_SETUP !== '1',
       id: 'ensure-nonpriv-idp-user',
-      name: 'Ensure test-users htpasswd IDP and test user exist',
+      name: 'Ensure HTPasswd test IDP user exists (reuse existing test IDP when present)',
       onError: 'throw',
       phase: SetupPhase.CLUSTER,
       run: async (ctx) => {
@@ -210,10 +207,9 @@ export function getSetupRules(): SetupRule[] {
         }
         const username = EnvVariables.testUsername;
         const password = EnvVariables.testUserPassword;
-        logger.info(
-          `Ensuring non-priv user "${username}" on htpasswd IDP "${NONPRIV_IDP_NAME}"...`,
-        );
-        const changed = ensureNonPrivUserExists(username, password, kubeconfig);
+        logger.info(`Ensuring non-priv user "${username}" on an HTPasswd test IDP...`);
+        const { changed, idpName } = ensureNonPrivUserExists(username, password, kubeconfig);
+        process.env.TEST_IDP = idpName;
         if (changed) {
           await waitForOAuthRollout(kubeconfig);
           await sleep(30_000);
@@ -222,7 +218,40 @@ export function getSetupRules(): SetupRule[] {
           await waitForOAuthRollout(kubeconfig, 90_000);
           await sleep(5_000);
         }
-        logger.success(`Non-priv user "${username}" is available via IDP "${NONPRIV_IDP_NAME}"`);
+        logger.success(`Non-priv user "${username}" is available via IDP "${idpName}"`);
+      },
+    },
+
+    {
+      // Independent of IDP create/reuse — always grant baseline RBAC to the test user.
+      guard: (ctx) =>
+        EnvVariables.isNonPrivUser &&
+        !EnvVariables.skipOcInvocations &&
+        Boolean(ctx.effectiveKubeConfigPath),
+      id: 'ensure-nonpriv-cluster-rbac',
+      name: 'Grant baseline non-priv RBAC to the HTPasswd test user',
+      onError: 'throw',
+      phase: SetupPhase.CLUSTER,
+      run: async (ctx) => {
+        const kubeconfig = ctx.effectiveKubeConfigPath;
+        if (!kubeconfig) {
+          throw new Error('Kubeconfig path missing before non-priv cluster RBAC setup');
+        }
+        pinKubeconfigToProcess(kubeconfig);
+        const username = EnvVariables.testUsername;
+        const testNamespace =
+          EnvVariables.testNonprivNamespace || EnvVariables.testNamespace || 'pw-test-nonpriv-ns';
+        await grantNonPrivClusterRbac({
+          kubeconfigPath: kubeconfig,
+          cnvNamespace: ctx.cnvNamespace || EnvVariables.cnvNamespace,
+          testNamespace,
+          username,
+        });
+        logger.success(
+          `Baseline non-priv RBAC applied for "${username}" (IDP ${
+            process.env.TEST_IDP || 'test'
+          })`,
+        );
       },
     },
     {

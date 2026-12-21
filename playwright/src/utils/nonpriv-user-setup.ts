@@ -1,6 +1,6 @@
 /**
  * Non-priv test user provisioning (kubevirt-ui 5.0 `ensureNonPrivUserExists`).
- * Creates/updates htpasswd secret + `test-users` HTPasswd IDP on the cluster OAuth CR.
+ * Prefer an existing HTPasswd test IDP on the cluster; only create `test-users` when none exists.
  */
 
 import { createHash } from 'crypto';
@@ -19,15 +19,71 @@ const HTPASSWD_SECRET = 'htpasswd-secret';
 const OPENSHIFT_CONFIG_NS = 'openshift-config';
 const OAUTH_AUTH_NS = 'openshift-authentication';
 
+export type NonPrivIdpInfo = {
+  name: string;
+  secretName: string;
+  /** False when we will create `test-users` because no suitable IDP exists yet. */
+  exists: boolean;
+};
+
+type OauthHtpasswdIdp = {
+  name?: string;
+  type?: string;
+  htpasswd?: { fileData?: { name?: string } };
+};
+
 function htpasswdLine(username: string, password: string): string {
   const sha1Hash = createHash('sha1').update(password).digest('base64');
   return `${username}:{SHA}${sha1Hash}`;
 }
 
-function readHtpasswdFile(kubeconfig: string): string | undefined {
+function listHtpasswdIdps(kubeconfig: string): OauthHtpasswdIdp[] {
+  try {
+    const raw = runOcCommand(`oc get oauth cluster -o json`, kubeconfig);
+    const oauth = JSON.parse(raw) as { spec?: { identityProviders?: OauthHtpasswdIdp[] } };
+    return (oauth.spec?.identityProviders ?? []).filter(
+      (idp) => idp.type === 'HTPasswd' && Boolean(idp.name),
+    );
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Prefer an existing test HTPasswd IDP (`TEST_IDP`, `test-users`, `test`, or name matching /^test/i).
+ * Only fall back to creating `test-users` when none of those exist.
+ */
+export function resolveNonPrivHtpasswdIdp(kubeconfig: string): NonPrivIdpInfo {
+  const idps = listHtpasswdIdps(kubeconfig);
+  const byName = (name: string) => idps.find((idp) => idp.name === name);
+
+  const pick = (idp: OauthHtpasswdIdp): NonPrivIdpInfo => ({
+    name: String(idp.name),
+    secretName: idp.htpasswd?.fileData?.name || HTPASSWD_SECRET,
+    exists: true,
+  });
+
+  const envIdp = process.env.TEST_IDP?.trim();
+  if (envIdp) {
+    const hit = byName(envIdp);
+    if (hit) return pick(hit);
+  }
+
+  for (const name of [NONPRIV_IDP_NAME, 'test']) {
+    const hit = byName(name);
+    if (hit) return pick(hit);
+  }
+
+  const fuzzy = idps.find((idp) => /^test/i.test(String(idp.name || '')));
+  if (fuzzy) return pick(fuzzy);
+
+  return { name: NONPRIV_IDP_NAME, secretName: HTPASSWD_SECRET, exists: false };
+}
+
+function readHtpasswdFile(secretName: string, kubeconfig: string): string | undefined {
   try {
     const b64 = runOcCommand(
-      `oc get secret ${HTPASSWD_SECRET} -n ${OPENSHIFT_CONFIG_NS} -o jsonpath='{.data.htpasswd}'`,
+      `oc get secret ${secretName} -n ${OPENSHIFT_CONFIG_NS} -o jsonpath='{.data.htpasswd}'`,
       kubeconfig,
     ).trim();
     if (!b64) {
@@ -39,28 +95,12 @@ function readHtpasswdFile(kubeconfig: string): string | undefined {
   }
 }
 
-/** Usernames currently provisioned by the `test-users` HTPasswd IDP (new and pre-existing). */
-export function listNonPrivTestUsers(kubeconfig: string): string[] {
-  const content = readHtpasswdFile(kubeconfig);
-  if (!content) {
-    return [];
-  }
-  return [
-    ...new Set(
-      content
-        .split('\n')
-        .map((line) => line.split(':')[0]?.trim())
-        .filter((username): username is string => Boolean(username)),
-    ),
-  ];
-}
-
-function writeHtpasswdSecret(content: string, kubeconfig: string): void {
+function writeHtpasswdSecret(secretName: string, content: string, kubeconfig: string): void {
   const tmp = path.join(os.tmpdir(), `pw-htpasswd-${Date.now()}`);
   fs.writeFileSync(tmp, content.endsWith('\n') ? content : `${content}\n`, 'utf8');
   try {
     runOcCommand(
-      `oc create secret generic ${HTPASSWD_SECRET} -n ${OPENSHIFT_CONFIG_NS} --from-file=htpasswd="${tmp}" --dry-run=client -o yaml | oc apply -f -`,
+      `oc create secret generic ${secretName} -n ${OPENSHIFT_CONFIG_NS} --from-file=htpasswd="${tmp}" --dry-run=client -o yaml | oc apply -f -`,
       kubeconfig,
       2 * MINUTE,
     );
@@ -69,22 +109,9 @@ function writeHtpasswdSecret(content: string, kubeconfig: string): void {
   }
 }
 
-function oauthHasTestUsersIdp(kubeconfig: string): boolean {
-  try {
-    const raw = runOcCommand(`oc get oauth cluster -o json`, kubeconfig);
-    const oauth = JSON.parse(raw) as {
-      spec?: { identityProviders?: Array<{ name?: string; type?: string }> };
-    };
-    return (oauth.spec?.identityProviders ?? []).some(
-      (idp) => idp.name === NONPRIV_IDP_NAME && idp.type === 'HTPasswd',
-    );
-  } catch {
-    return false;
-  }
-}
-
-function addTestUsersIdpToOAuth(kubeconfig: string): boolean {
-  if (oauthHasTestUsersIdp(kubeconfig)) {
+function addTestUsersIdpToOAuth(kubeconfig: string, secretName: string): boolean {
+  const existing = resolveNonPrivHtpasswdIdp(kubeconfig);
+  if (existing.exists) {
     return false;
   }
   const raw = runOcCommand(`oc get oauth cluster -o json`, kubeconfig);
@@ -93,7 +120,8 @@ function addTestUsersIdpToOAuth(kubeconfig: string): boolean {
   };
   const idps = [...(oauth.spec?.identityProviders ?? [])];
   idps.push({
-    htpasswd: { fileData: { name: HTPASSWD_SECRET } },
+    htpasswd: { fileData: { name: secretName } },
+    mappingMethod: 'claim',
     name: NONPRIV_IDP_NAME,
     type: 'HTPasswd',
   });
@@ -113,11 +141,12 @@ function addTestUsersIdpToOAuth(kubeconfig: string): boolean {
   } finally {
     fs.unlinkSync(patchFile);
   }
+  logger.info(`Created HTPasswd IDP "${NONPRIV_IDP_NAME}" (no existing test IDP on cluster)`);
   return true;
 }
 
-function removeStaleIdentities(username: string, kubeconfig: string): void {
-  const expected = `${NONPRIV_IDP_NAME}:${username}`;
+function removeStaleIdentities(username: string, idpName: string, kubeconfig: string): void {
+  const expected = `${idpName}:${username}`;
   try {
     const raw = runOcCommand(`oc get identities.user.openshift.io -o json`, kubeconfig);
     const list = JSON.parse(raw) as {
@@ -130,28 +159,40 @@ function removeStaleIdentities(username: string, kubeconfig: string): void {
       }
       runOcCommand(`oc delete identity.user.openshift.io ${idName} --ignore-not-found`, kubeconfig);
       runOcCommand(`oc delete user ${username} --ignore-not-found`, kubeconfig);
-      logger.info(`Removed stale identity ${idName} for user ${username}`);
+      logger.info(`Removed stale identity ${idName} for user ${username} (keeping ${expected})`);
     }
   } catch {
     // Best-effort — login will surface mapping errors if cleanup fails.
   }
 }
 
+export type EnsureNonPrivUserResult = {
+  changed: boolean;
+  idpName: string;
+};
+
 /**
- * Ensures `test-users` htpasswd IDP exists and `username` is in the htpasswd secret.
- * @returns true when OAuth or htpasswd secret was changed (OAuth rollout may be required).
+ * Ensure a non-priv htpasswd user exists on a test IDP.
+ * Reuses an existing test HTPasswd IDP when present; only creates `test-users` otherwise.
  */
 export function ensureNonPrivUserExists(
   username: string,
   password: string,
   kubeconfig: string,
-): boolean {
+): EnsureNonPrivUserResult {
+  let idp = resolveNonPrivHtpasswdIdp(kubeconfig);
+  if (idp.exists) {
+    logger.info(
+      `Reusing existing HTPasswd IDP "${idp.name}" (secret ${idp.secretName}) — not applying ${NONPRIV_IDP_NAME}`,
+    );
+  }
+
   let changed = false;
   const newLine = htpasswdLine(username, password);
 
-  const existing = readHtpasswdFile(kubeconfig);
+  const existing = readHtpasswdFile(idp.secretName, kubeconfig);
   if (existing === undefined) {
-    writeHtpasswdSecret(`${newLine}\n`, kubeconfig);
+    writeHtpasswdSecret(idp.secretName, `${newLine}\n`, kubeconfig);
     changed = true;
   } else {
     const lines = existing.split('\n');
@@ -168,16 +209,30 @@ export function ensureNonPrivUserExists(
       updated = existing.endsWith('\n') ? existing : `${existing}\n`;
     }
     if (changed) {
-      writeHtpasswdSecret(updated, kubeconfig);
+      writeHtpasswdSecret(idp.secretName, updated, kubeconfig);
     }
   }
 
-  if (addTestUsersIdpToOAuth(kubeconfig)) {
+  if (!idp.exists && addTestUsersIdpToOAuth(kubeconfig, idp.secretName)) {
     changed = true;
+    idp = resolveNonPrivHtpasswdIdp(kubeconfig);
   }
 
-  removeStaleIdentities(username, kubeconfig);
-  return changed;
+  removeStaleIdentities(username, idp.name, kubeconfig);
+  return { changed, idpName: idp.name };
+}
+
+/**
+ * Force oauth-openshift pods to remount the htpasswd secret after IDP/secret changes.
+ * `oc apply` on the secret alone does not remount into running oauth pods.
+ */
+export function restartOAuthServers(kubeconfig: string): void {
+  logger.info(`Restarting oauth-openshift in ${OAUTH_AUTH_NS} to pick up htpasswd changes...`);
+  runOcCommand(
+    `oc rollout restart deployment/oauth-openshift -n ${OAUTH_AUTH_NS}`,
+    kubeconfig,
+    MINUTE,
+  );
 }
 
 /** Wait for OAuth server deployment after IDP/htpasswd changes. */

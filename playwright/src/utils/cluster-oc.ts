@@ -58,17 +58,31 @@ export function canRunOc(): boolean {
   return Boolean(resolveKubeconfig());
 }
 
+/** Strip passwords from oc argv strings before putting them in errors/logs. */
+export function redactOcCommand(cmd: string): string {
+  return cmd
+    .replace(/(-p|--password)\s+"[^"]*"/gi, '$1 "***"')
+    .replace(/(-p|--password)\s+'[^']*'/gi, "$1 '***'")
+    .replace(/(-p|--password)\s+\S+/gi, '$1 ***');
+}
+
 export function runOcCommand(cmd: string, kubeconfig?: string, timeoutMs = MINUTE): string {
   if (EnvVariables.skipOcInvocations) {
-    throw new Error(`oc is disabled (IS_LOCAL=1 or SKIP_OC_LOGIN): ${cmd}`);
+    throw new Error(`oc is disabled (IS_LOCAL=1 or SKIP_OC_LOGIN): ${redactOcCommand(cmd)}`);
   }
   const kube = kubeconfig ?? resolveKubeconfig();
   const prefix = kube ? `KUBECONFIG="${kube}" ` : '';
-  return execSync(`${prefix}${cmd}`, {
-    encoding: 'utf8',
-    stdio: ['pipe', 'pipe', 'pipe'],
-    timeout: timeoutMs,
-  });
+  try {
+    return execSync(`${prefix}${cmd}`, {
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: timeoutMs,
+    });
+  } catch (err) {
+    const e = err as { stderr?: string; stdout?: string; message?: string };
+    const detail = redactOcCommand(e.stderr || e.stdout || e.message || String(err));
+    throw new Error(detail);
+  }
 }
 
 function runOc(cmd: string, kubeconfig?: string, timeoutMs = MINUTE): string {
@@ -84,15 +98,36 @@ export function isKubeconfigAuthenticated(kubeconfig: string): boolean {
   }
 }
 
-/** Re-run kubeadmin `oc login` when the on-disk kubeconfig token is missing or expired. */
+/**
+ * Re-run kubeadmin `oc login` when the on-disk kubeconfig is missing, expired,
+ * or pointed at a different cluster than `CLUSTER_URL` / console-derived API.
+ */
 export function ensureKubeconfigAuthenticated(kubeConfigPath: string): void {
-  if (isKubeconfigAuthenticated(kubeConfigPath)) {
+  const clusterUrl = EnvVariables.clusterUrl;
+  const exists = fs.existsSync(kubeConfigPath);
+  // current-context must match CLUSTER_URL — a sibling context for the right
+  // cluster in a multi-cluster kubeconfig is not enough (oc uses current only).
+  const matchesCluster =
+    !clusterUrl ||
+    clusterUrl.includes('cluster.local') ||
+    (exists && kubeconfigMatchesClusterUrl(kubeConfigPath, clusterUrl));
+
+  if (exists && matchesCluster && isKubeconfigAuthenticated(kubeConfigPath)) {
     return;
   }
   ocLoginToCluster(kubeConfigPath);
   if (!isKubeconfigAuthenticated(kubeConfigPath)) {
     throw new Error(
       `Kubeconfig at ${kubeConfigPath} is not authenticated after oc login (check OPENSHIFT_PASSWORD / CLUSTER_URL)`,
+    );
+  }
+  if (
+    clusterUrl &&
+    !clusterUrl.includes('cluster.local') &&
+    !kubeconfigMatchesClusterUrl(kubeConfigPath, clusterUrl)
+  ) {
+    throw new Error(
+      `Kubeconfig at ${kubeConfigPath} current-context is not ${clusterUrl} after oc login`,
     );
   }
 }
@@ -115,64 +150,84 @@ export function ocLoginToCluster(kubeConfigPath: string): void {
   );
 }
 
-/** Console stores prefs under `user-settings-<uid>` (kubeadmin → `user-settings-kubeadmin`). */
-export function resolveConsoleUserSettingsResourceId(
-  kubeconfig: string,
-  openshiftUsername: string,
-): string {
-  if (
-    openshiftUsername === 'kubeadmin' ||
-    openshiftUsername === 'kube:admin' ||
-    openshiftUsername === 'kube-admin'
-  ) {
-    return 'kubeadmin';
-  }
-  try {
-    const uid = runOc(
-      `oc get user ${openshiftUsername} -o jsonpath='{.metadata.uid}'`,
-      kubeconfig,
-    ).trim();
-    if (uid) {
-      return uid;
-    }
-  } catch {
-    // fall through to username
-  }
-  return openshiftUsername;
-}
-
 /** Non-priv / janitor only — privileged lanes patch user-settings via console proxy after login. */
 export function patchConsoleUserSettings(kubeconfig: string, settingsKey: string): void {
   const namespace = 'openshift-console-user-settings';
-  const resourceId = resolveConsoleUserSettingsResourceId(kubeconfig, settingsKey);
-  const configMapName = `user-settings-${resourceId}`;
+  const configMapName = `user-settings-${settingsKey}`;
   const preferences = consoleUserSettingsPreferencesJson();
-  const patchFile = path.join(os.tmpdir(), `pw-console-user-settings-${Date.now()}.json`);
-  fs.writeFileSync(
-    patchFile,
-    JSON.stringify({
-      data: {
-        [resourceId]: preferences,
-        'console.lastNamespace': CONSOLE_LAST_NAMESPACE_ALL,
-      },
+  const data = {
+    [settingsKey]: preferences,
+    'console.lastNamespace': CONSOLE_LAST_NAMESPACE_ALL,
+    'console.guidedTour': JSON.stringify({
+      admin: { completed: true },
+      dev: { completed: true },
+      'virtualization-perspective': { completed: true },
     }),
-    'utf8',
-  );
+  };
+  const patchFile = path.join(os.tmpdir(), `pw-console-user-settings-${Date.now()}.json`);
+  fs.writeFileSync(patchFile, JSON.stringify({ data }), 'utf8');
   try {
-    runOc(
-      `oc patch configmap ${configMapName} -n ${namespace} --type merge --patch-file "${patchFile}"`,
-      kubeconfig,
-    );
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    if (message.includes('NotFound')) {
-      // Console creates the CM on first login; silent skip if setup ran before that.
-      return;
+    try {
+      runOc(
+        `oc patch configmap ${configMapName} -n ${namespace} --type merge --patch-file "${patchFile}"`,
+        kubeconfig,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message.includes('NotFound')) {
+        throw err;
+      }
+      // First login: console has not created the CM yet — create it as kubeadmin.
+      const manifest = path.join(os.tmpdir(), `pw-console-user-settings-cm-${Date.now()}.json`);
+      fs.writeFileSync(
+        manifest,
+        JSON.stringify({
+          apiVersion: 'v1',
+          data,
+          kind: 'ConfigMap',
+          metadata: { name: configMapName, namespace },
+        }),
+        'utf8',
+      );
+      try {
+        runOc(`oc apply -f "${manifest}"`, kubeconfig);
+      } finally {
+        fs.unlinkSync(manifest);
+      }
     }
-    throw err;
   } finally {
     fs.unlinkSync(patchFile);
   }
+}
+
+/**
+ * After non-priv browser login, patch welcome / guided-tour settings as kubeadmin.
+ * The test-user API client cannot create openshift-console-user-settings CMs.
+ */
+export function ensureNonPrivWelcomeSettingsViaOc(
+  kubeconfig: string,
+  openshiftUsername: string,
+  cnvNamespace?: string,
+): void {
+  let uid: string | undefined;
+  try {
+    uid = runOc(
+      `oc get user ${openshiftUsername} -o jsonpath='{.metadata.uid}'`,
+      kubeconfig,
+    ).trim();
+  } catch {
+    uid = undefined;
+  }
+
+  const settingsKeys = new Set<string>([openshiftUsername]);
+  if (uid) {
+    settingsKeys.add(uid);
+  }
+  for (const key of settingsKeys) {
+    patchConsoleUserSettings(kubeconfig, key);
+  }
+
+  patchKubevirtUserSettingsHideWelcomeForUser(kubeconfig, openshiftUsername, cnvNamespace);
 }
 
 const KUBEVIRT_USER_SETTINGS_CM = 'kubevirt-user-settings';
@@ -193,14 +248,15 @@ export function patchKubevirtUserSettingsHideWelcomeForUser(
   } catch {
     uid = undefined;
   }
-  const dataKey = openshiftUserKubevirtSettingsDataKey(openshiftUsername, uid || undefined);
-  patchKubevirtUserSettingsHideWelcomeForDataKey(kubeconfig, dataKey, namespace);
-  // Also username key — product prefers uid but falls back to sanitized name.
-  const nameKey = openshiftUserKubevirtSettingsDataKey(openshiftUsername, undefined);
-  if (nameKey !== dataKey) {
-    patchKubevirtUserSettingsHideWelcomeForDataKey(kubeconfig, nameKey, namespace);
+  const primaryKey = openshiftUserKubevirtSettingsDataKey(openshiftUsername, uid || undefined);
+  const keys = new Set<string>([primaryKey, openshiftUsername]);
+  if (uid) {
+    keys.add(uid);
   }
-  if (dataKey !== 'kube-admin') {
+  for (const key of keys) {
+    patchKubevirtUserSettingsHideWelcomeForDataKey(kubeconfig, key, namespace);
+  }
+  if (!keys.has('kube-admin')) {
     patchKubevirtUserSettingsHideWelcomeForDataKey(kubeconfig, 'kube-admin', namespace);
   }
 }
